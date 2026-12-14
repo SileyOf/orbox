@@ -23,6 +23,8 @@ export const siteSchema = z.object({
   shareAi: z.boolean(),
   /** 注册时是否必须先验证邮箱（需要配置系统发信） */
   emailVerification: z.enum(['off', 'required']),
+  /** 强制两步验证：off 不强制；admins 管理员必须开启；all 所有人必须开启 */
+  require2fa: z.enum(['off', 'admins', 'all']),
   /** 新用户（以及没单独设置过权限的用户）的默认权限 */
   defaultPerms: z.lazy(() => permsSchema),
 });
@@ -62,6 +64,7 @@ const defaults = (): SiteConfig => ({
   defaultTimezone: 'Asia/Shanghai',
   shareAi: config.ai.shared,
   emailVerification: 'off',
+  require2fa: 'off',
   defaultPerms: DEFAULT_PERMS,
 });
 

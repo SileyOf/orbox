@@ -1,9 +1,10 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { publicUser, requireUser, startSession, toUser } from '../auth.js';
+import { getUser, publicUser, requireUser, startSession, twoFactorRequired } from '../auth.js';
 import { config } from '../config.js';
 import { decrypt, encrypt, hashPassword, randomToken, verifyPassword } from '../crypto.js';
-import { exec, one } from '../db.js';
+import { exec, getPool, one } from '../db.js';
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { disconnect } from '../events.js';
 import { checkCode, maskEmail, mailerReady, sendCode } from '../mailer.js';
 import { siteConfig } from '../site.js';
@@ -13,13 +14,13 @@ import { newRecoveryCodes, newTotpSecret, otpauthUri, useRecoveryCode, verifyTot
 
 const email = z.string().trim().toLowerCase().email('邮箱格式不正确');
 const code = z.string().trim().min(4).max(20);
-const fail = (message: string, statusCode = 400) => Object.assign(new Error(message), { statusCode });
+export const fail = (message: string, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 
 // ---------------- 简单的内存限流 ----------------
 
 const hits = new Map<string, { n: number; until: number }>();
 /** 窗口内超过 max 次就拒绝 */
-function throttle(key: string, max: number, windowMs = 15 * 60_000) {
+export function throttle(key: string, max: number, windowMs = 15 * 60_000) {
   const h = hits.get(key);
   if (!h || h.until < Date.now()) hits.set(key, { n: 1, until: Date.now() + windowMs });
   else if (++h.n > max) throw fail('操作太频繁，请稍后再试', 429);
@@ -33,11 +34,11 @@ interface Ticket {
   expires: number;
   attempts: number;
 }
-const tickets = new Map<string, Ticket>();
+export const tickets = new Map<string, Ticket>();
 
-export type TwoFactorMethod = 'totp' | 'email' | 'recovery';
+export type TwoFactorMethod = 'passkey' | 'totp' | 'email' | 'recovery';
 
-interface SecurityRow {
+export interface SecurityRow {
   id: number;
   email: string;
   email_verified_at: Date | null;
@@ -46,9 +47,10 @@ interface SecurityRow {
   totp_secret_enc: string | null;
   recovery_codes: string[] | null;
   password_hash: string;
+  passkeys: number;
 }
 
-const twoFactorOn = (u: Pick<SecurityRow, 'totp_enabled' | 'email_otp'>) => !!(u.totp_enabled || u.email_otp);
+const twoFactorOn = (u: Pick<SecurityRow, 'totp_enabled' | 'email_otp' | 'passkeys'>) => !!(u.totp_enabled || u.email_otp || Number(u.passkeys) > 0);
 
 /**
  * 密码验证通过后调用：这个用户需要两步验证时返回票据和可用的方式，否则返回 null（直接登录）。
@@ -56,6 +58,7 @@ const twoFactorOn = (u: Pick<SecurityRow, 'totp_enabled' | 'email_otp'>) => !!(u
 export function beginTwoFactor(u: SecurityRow): { ticket: string; methods: TwoFactorMethod[]; emailHint: string } | null {
   if (!twoFactorOn(u) || config.disable2fa) return null;
   const methods: TwoFactorMethod[] = [];
+  if (Number(u.passkeys) > 0) methods.push('passkey');
   if (u.totp_enabled && u.totp_secret_enc) methods.push('totp');
   if (u.email_otp && mailerReady()) methods.push('email');
   if (u.recovery_codes?.length) methods.push('recovery');
@@ -66,7 +69,7 @@ export function beginTwoFactor(u: SecurityRow): { ticket: string; methods: TwoFa
   return { ticket, methods, emailHint: maskEmail(u.email) };
 }
 
-function ticketOf(id: string): Ticket {
+export function ticketOf(id: string): Ticket {
   const t = tickets.get(id);
   if (!t || t.expires < Date.now()) {
     tickets.delete(id);
@@ -75,25 +78,62 @@ function ticketOf(id: string): Ticket {
   return t;
 }
 
-const securityRow = (userId: number) =>
+export const securityRow = (userId: number) =>
   one<SecurityRow>(
-    'SELECT id, email, email_verified_at, totp_enabled, email_otp, totp_secret_enc, recovery_codes, password_hash FROM users WHERE id = ? AND disabled = 0',
+    `SELECT u.id, u.email, u.email_verified_at, u.totp_enabled, u.email_otp, u.totp_secret_enc, u.recovery_codes, u.password_hash,
+       (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkeys FROM users u WHERE u.id = ? AND u.disabled = 0`,
     [userId],
   );
 
-async function requirePassword(req: FastifyRequest, password: string | undefined): Promise<SecurityRow> {
+export async function requirePassword(req: FastifyRequest, password: string | undefined): Promise<SecurityRow> {
   const row = (await securityRow(req.user.id))!;
   throttle(`pw:${req.user.id}`, 10);
   if (!password || !(await verifyPassword(password, row.password_hash))) throw fail('当前密码不正确');
   return row;
 }
 
+/** 删除验证方式时锁住用户行，在同一事务里检查删除后的状态，避免并发移除最后一种方式。 */
+export async function removeFactor(u: SecurityRow, factor: 'totp' | 'email' | { passkey: string }) {
+  const db = await getPool().getConnection();
+  try {
+    await db.beginTransaction();
+    const [[user]] = await db.query<RowDataPacket[]>(
+      'SELECT is_admin, password_hash FROM users WHERE id = ? AND disabled = 0 FOR UPDATE', [u.id],
+    );
+    if (!user || user.password_hash !== u.password_hash) throw fail('账号状态已变化，请重新登录', 401);
+    if (factor === 'totp') {
+      await db.query('UPDATE users SET totp_enabled = 0, totp_secret_enc = NULL WHERE id = ?', [u.id]);
+    } else if (factor === 'email') {
+      await db.query('UPDATE users SET email_otp = 0 WHERE id = ?', [u.id]);
+    } else {
+      const [res] = await db.query<ResultSetHeader>('DELETE FROM passkeys WHERE id = ? AND user_id = ?', [factor.passkey, u.id]);
+      if (!res.affectedRows) throw fail('通行密钥不存在', 404);
+    }
+    const [[remaining]] = await db.query<RowDataPacket[]>(
+      'SELECT totp_enabled OR email_otp OR EXISTS(SELECT 1 FROM passkeys WHERE user_id = ?) AS active FROM users WHERE id = ?', [u.id, u.id],
+    );
+    if (!remaining.active) {
+      if (twoFactorRequired({ is_admin: user.is_admin })) throw fail('管理员要求开启两步验证，至少要保留一种方式');
+      await db.query('UPDATE users SET recovery_codes = NULL WHERE id = ?', [u.id]);
+    }
+    await db.commit();
+  } catch (error) {
+    await db.rollback();
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+
 /** 开启任何一种两步验证时，如果还没有恢复码就生成一组；返回明文（只显示这一次） */
-async function ensureRecoveryCodes(u: SecurityRow): Promise<string[] | null> {
+export async function ensureRecoveryCodes(u: Pick<SecurityRow, 'id' | 'recovery_codes'>, db?: PoolConnection): Promise<string[] | null> {
   if (u.recovery_codes?.length) return null;
   const { plain, hashed } = newRecoveryCodes();
-  await exec('UPDATE users SET recovery_codes = ? WHERE id = ?', [JSON.stringify(hashed), u.id]);
-  return plain;
+  const result = await exec(
+    'UPDATE users SET recovery_codes = ? WHERE id = ? AND (recovery_codes IS NULL OR JSON_LENGTH(recovery_codes) = 0)',
+    [JSON.stringify(hashed), u.id], db,
+  );
+  return result.affectedRows === 1 ? plain : null;
 }
 
 export async function securityRoutes(app: FastifyInstance) {
@@ -123,15 +163,18 @@ export async function securityRoutes(app: FastifyInstance) {
     else if (body.method === 'recovery' && u.recovery_codes?.length) {
       const left = useRecoveryCode(u.recovery_codes, body.code);
       if (left) {
-        ok = true;
-        await exec('UPDATE users SET recovery_codes = ? WHERE id = ?', [JSON.stringify(left), u.id]);
+        // 多台设备同时提交时，只有仍持有这一版恢复码的请求能成功。
+        const updated = await exec('UPDATE users SET recovery_codes = ? WHERE id = ? AND recovery_codes = CAST(? AS JSON)', [
+          JSON.stringify(left), u.id, JSON.stringify(u.recovery_codes),
+        ]);
+        ok = updated.affectedRows === 1;
       }
     }
     if (!ok) throw fail(body.method === 'recovery' ? '恢复码不正确或已经用过' : '验证码不正确或已过期', 401);
-    tickets.delete(body.ticket);
+    if (!tickets.delete(body.ticket)) throw fail('登录请求已失效，请重新登录', 401);
     await exec('UPDATE users SET last_login_at = UTC_TIMESTAMP() WHERE id = ?', [u.id]);
     await startSession(req, reply, u.id);
-    return publicUser(toUser((await one('SELECT * FROM users WHERE id = ?', [u.id]))!));
+    return publicUser((await getUser(u.id))!);
   });
 
   // ================= 注册后的邮箱验证 =================
@@ -143,7 +186,7 @@ export async function securityRoutes(app: FastifyInstance) {
     if (!row || !(await checkCode(body.email, 'verify', body.code)).ok) throw fail('验证码不正确或已过期');
     await exec('UPDATE users SET email_verified_at = UTC_TIMESTAMP(), verify_pending = 0, last_login_at = UTC_TIMESTAMP() WHERE id = ?', [row.id]);
     await startSession(req, reply, Number(row.id));
-    return publicUser(toUser((await one('SELECT * FROM users WHERE id = ?', [row.id]))!));
+    return publicUser((await getUser(Number(row.id)))!);
   });
 
   app.post('/api/auth/verify/resend', async (req) => {
@@ -195,6 +238,9 @@ export async function securityRoutes(app: FastifyInstance) {
       totp: !!u.totp_enabled,
       emailOtp: !!u.email_otp,
       recoveryLeft: u.recovery_codes?.length ?? 0,
+      passkeys: Number(u.passkeys),
+      /** 站点是否要求这个用户开启两步验证（要求时不能把最后一种方式关掉） */
+      required: twoFactorRequired({ is_admin: req.user.isAdmin }),
     };
   });
 
@@ -256,14 +302,14 @@ export async function securityRoutes(app: FastifyInstance) {
       await exec('UPDATE users SET email_otp = 1 WHERE id = ?', [u.id]);
       return { ok: true, recoveryCodes: await ensureRecoveryCodes(u) };
     }
-    await exec('UPDATE users SET email_otp = 0, recovery_codes = IF(totp_enabled = 1, recovery_codes, NULL) WHERE id = ?', [u.id]);
+    await removeFactor(u, 'email');
     return { ok: true, recoveryCodes: null };
   });
 
   app.post('/api/me/2fa/totp/disable', { preHandler: requireUser }, async (req) => {
     const { password } = z.object({ password: z.string() }).parse(req.body);
     const u = await requirePassword(req, password);
-    await exec('UPDATE users SET totp_enabled = 0, totp_secret_enc = NULL, recovery_codes = IF(email_otp = 1, recovery_codes, NULL) WHERE id = ?', [u.id]);
+    await removeFactor(u, 'totp');
     return { ok: true };
   });
 

@@ -20,6 +20,7 @@ import { startBots, stopBots } from './bots/hub.js';
 import { accountRoutes } from './routes/accounts.js';
 import { mailRoutes } from './routes/mail.js';
 import { noteRoutes } from './routes/notes.js';
+import { passkeyRoutes } from './routes/passkeys.js';
 import { securityRoutes } from './routes/security.js';
 import { taskRoutes } from './routes/tasks.js';
 import { aiRoutes } from './routes/ai.js';
@@ -87,6 +88,7 @@ await app.register(cookie);
 await app.register(multipart, { limits: { fileSize: 25 * 1024 * 1024, files: 20 } });
 await app.register(authRoutes);
 await app.register(securityRoutes);
+await app.register(passkeyRoutes);
 await app.register(accountRoutes);
 await app.register(mailRoutes);
 await app.register(taskRoutes);
@@ -101,7 +103,9 @@ await app.register(siteRoutes);
 if (existsSync(webDist)) {
   await app.register(fastifyStatic, { root: webDist });
   app.setNotFoundHandler((req, reply) =>
-    req.url.startsWith('/api/') || req.url.startsWith('/mcp') ? reply.code(404).send({ error: 'Not found' }) : reply.sendFile('index.html'),
+    req.url.startsWith('/api/') || req.url.startsWith('/mcp') || req.url.startsWith('/assets/')
+      ? reply.code(404).send({ error: 'Not found' })
+      : reply.sendFile('index.html'),
   );
 }
 

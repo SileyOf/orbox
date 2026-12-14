@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { PoolConnection } from 'mysql2/promise';
 import { z } from 'zod';
 import { APP_VERSION, config } from './config.js';
 import { hashPassword, randomToken, sha256, verifyPassword } from './crypto.js';
@@ -9,6 +10,7 @@ import { ALL_PERMS, publicSite, siteConfig } from './site.js';
 import type { Perms } from './site.js';
 
 const COOKIE = 'orbox_sid';
+export const sessionId = (req: FastifyRequest) => sha256(req.cookies[COOKIE]!);
 const SESSION_DAYS = 30;
 
 export interface UserSettings {
@@ -84,8 +86,10 @@ export interface User {
   /** 生效的权限（管理员全开；没单独设置的用站点默认） */
   perms: Perms;
   emailVerified: boolean;
-  /** 是否开启了两步验证 */
+  /** 是否开启了两步验证（动态码、邮箱验证码或通行密钥任意一种） */
   twoFactor: boolean;
+  /** 站点要求这个用户开启两步验证，但他还没开：只能访问安全设置，开启后才能正常使用 */
+  mustSetup2fa: boolean;
 }
 
 declare module 'fastify' {
@@ -93,6 +97,18 @@ declare module 'fastify' {
     user: User;
   }
 }
+
+/** 查用户时一起带上通行密钥数量（两步验证的判断要用） */
+export const USER_COLUMNS = `u.*, (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkeys`;
+
+const has2fa = (row: any) => !!(row.totp_enabled || row.email_otp || Number(row.passkeys) > 0);
+
+/** 站点是否要求这个用户开启两步验证 */
+export function twoFactorRequired(row: { is_admin: number | boolean }): boolean {
+  const r = siteConfig().require2fa;
+  return !config.disable2fa && (r === 'all' || (r === 'admins' && !!row.is_admin));
+}
+const mustSetup2fa = (row: any) => twoFactorRequired(row) && !has2fa(row);
 
 export function toUser(row: any): User {
   return {
@@ -103,7 +119,8 @@ export function toUser(row: any): User {
     timezone: row.timezone,
     perms: row.is_admin ? ALL_PERMS : { ...siteConfig().defaultPerms, ...(row.perms || {}) },
     emailVerified: !!row.email_verified_at,
-    twoFactor: !!(row.totp_enabled || row.email_otp),
+    twoFactor: has2fa(row),
+    mustSetup2fa: mustSetup2fa(row),
     settings: {
       ...defaultSettings,
       ...(row.settings || {}),
@@ -124,19 +141,29 @@ export function publicUser(u: User) {
 
 export async function getUser(id: number): Promise<User | undefined> {
   // 停用的用户视为不存在：他的 MCP 令牌、聊天机器人和各种推送随之失效
-  const row = await one('SELECT * FROM users WHERE id = ? AND disabled = 0', [id]);
+  const row = await one(`SELECT ${USER_COLUMNS} FROM users u WHERE u.id = ? AND u.disabled = 0`, [id]);
   return row ? toUser(row) : undefined;
 }
 
 export async function startSession(req: FastifyRequest, reply: FastifyReply, userId: number) {
+  const session = await createSession(userId, req.headers['user-agent'] || '');
+  setSessionCookie(reply, session);
+}
+
+/** 在调用方的事务内写入会话，提交成功后才能发送 Cookie。 */
+export async function createSession(userId: number, agent: string, db?: PoolConnection) {
   const token = randomToken();
   const expires = new Date(Date.now() + SESSION_DAYS * 86400_000);
   await exec('INSERT INTO sessions (id, user_id, user_agent, expires_at) VALUES (?, ?, ?, ?)', [
     sha256(token),
     userId,
-    String(req.headers['user-agent'] || '').slice(0, 255),
+    agent.slice(0, 255),
     expires,
-  ]);
+  ], db);
+  return { token, expires };
+}
+
+export function setSessionCookie(reply: FastifyReply, { token, expires }: { token: string; expires: Date }) {
   reply.setCookie(COOKIE, token, {
     path: '/',
     httpOnly: true,
@@ -152,11 +179,13 @@ export async function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
   if (!req.user.isAdmin) return reply.code(403).send({ error: '需要管理员权限' });
 }
 
+const SETUP_2FA_ALLOWED = /^\/api\/(me|me\/(security|sessions|logout-others|2fa\/.*|passkeys(\/.*)?|email\/.*)|site|auth\/status)$/;
+
 export async function requireUser(req: FastifyRequest, reply: FastifyReply) {
   const token = req.cookies[COOKIE];
   if (token) {
     const row = await one(
-      `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
+      `SELECT ${USER_COLUMNS} FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.id = ? AND s.expires_at > UTC_TIMESTAMP() AND u.disabled = 0`,
       [sha256(token)],
     );
@@ -165,6 +194,10 @@ export async function requireUser(req: FastifyRequest, reply: FastifyReply) {
       // 最近活跃时间：5 分钟内只写一次
       const seen = row.last_seen_at ? new Date(row.last_seen_at).getTime() : 0;
       if (Date.now() - seen > 300_000) void exec('UPDATE users SET last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [row.id]).catch(() => {});
+      // 被要求开启两步验证但还没开：只放行设置两步验证需要的接口
+      const path = req.routeOptions.url || '';
+      if (req.user.mustSetup2fa && (!SETUP_2FA_ALLOWED.test(path) || (path === '/api/me' && req.method !== 'GET')))
+        return reply.code(403).send({ error: '管理员要求开启两步验证，请先在 设置 → 安全 里开启', setup2fa: true });
       return;
     }
   }
@@ -308,7 +341,7 @@ export async function authRoutes(app: FastifyInstance) {
     const body = z.object({ email: z.string().trim().toLowerCase(), password: z.string() }).parse(req.body);
     const keys = [`e:${body.email}`, `i:${req.ip}`];
     if (limited(keys[0], 10) || limited(keys[1], 30)) return reply.code(429).send({ error: '失败次数太多，请 15 分钟后再试' });
-    const row = await one('SELECT * FROM users WHERE email = ?', [body.email]);
+    const row = await one(`SELECT ${USER_COLUMNS} FROM users u WHERE u.email = ?`, [body.email]);
     const ok = row
       ? await verifyPassword(body.password, row.password_hash)
       : await verifyPassword(body.password, await (dummyHash ??= hashPassword('orbox-dummy'))).then(() => false);

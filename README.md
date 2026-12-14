@@ -4,7 +4,7 @@
 
 兼容 mailcow 和任何标准 IMAP / SMTP 邮箱；Outlook / Microsoft 365 和 Gmail 支持 OAuth 登录。
 
-[![版本](https://img.shields.io/badge/版本-0.7.0-cceb79)](CHANGELOG.md)
+[![版本](https://img.shields.io/badge/版本-0.8.0-cceb79)](CHANGELOG.md)
 [![Docker](https://img.shields.io/docker/pulls/yuki955/orbox?label=docker%20pulls)](https://hub.docker.com/r/yuki955/orbox)
 [![许可证](https://img.shields.io/badge/许可证-PolyForm%20Noncommercial-blue)](LICENSE)
 
@@ -55,6 +55,7 @@ docker compose up -d --build
 
 **📬 邮件**
 - 多用户、多邮箱，统一收件箱；新邮件实时到达
+- 手机端左滑邮件显示归档按钮，点击后才归档
 - 自动识别**验证码**（中 / 英 / 日 / 韩常见写法），通知里一键复制
 - 会话线程、全文搜索、稍后处理、定时发送、撤销发送、服务器草稿
 - 自动提取续费、验证、物流、退订等关键链接，并提示可疑的钓鱼链接
@@ -78,7 +79,8 @@ docker compose up -d --build
 - 每个邮箱默认不允许 AI 读取，需要单独开启
 
 **🔐 账号与管理**
-- 两步验证（动态码 App、邮箱验证码、恢复码）、邮箱验证、邮件找回密码、登录设备管理
+- 通行密钥（Passkey）免密登录，或在输入密码后用通行密钥、动态码、邮箱验证码或恢复码验证
+- 可要求管理员或所有用户开启两步验证；支持邮箱验证、邮件找回密码、登录设备管理
 - 后台：站点外观、注册方式（开放 / 邀请码 / 关闭）、用户与权限、共享模型、运行日志
 - 机器人、Outlook / Gmail 登录、系统发信的凭据都在网页里配置，带分步说明
 - 浅色 / 深色 / 自动、通透 / 实色面板、强调色；可安装到手机主屏幕（PWA）
@@ -123,7 +125,8 @@ web/      React + Vite 单页应用
 - [x] 后台管理、用户权限、运行日志、网页安装向导
 - [x] 周期计划（账单、农历生日）、简单记
 - [x] 两步验证、邮箱验证、找回密码
-- [ ] 通行密钥（Passkey）、接口级自动化测试
+- [x] 通行密钥（Passkey）、强制两步验证、按页面加载
+- [ ] 扩展接口级自动化测试
 - [ ] 1.0：稳定的数据结构和升级路径
 
 ## 许可证

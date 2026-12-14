@@ -74,6 +74,8 @@ export interface User {
   emailVerified: boolean;
   /** 是否开启了两步验证 */
   twoFactor: boolean;
+  /** 站点要求开启两步验证但还没开：只能先去设置 */
+  mustSetup2fa: boolean;
   /** 管理员给这个用户开放的功能 */
   perms: { maxAccounts: number; sharedAi: boolean; ownAi: boolean; bots: boolean; mcp: boolean; privateHosts: boolean };
 }

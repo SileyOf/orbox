@@ -1,18 +1,25 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CalendarCheck, Mail as MailIcon, Palette, Settings as SettingsIcon, Sparkles } from 'lucide-react';
-import { createContext, useContext, useEffect, useState } from 'react';
+import { Suspense, createContext, lazy, useContext, useEffect, useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { ApiError, api } from './api';
 import type { Account, SiteInfo, Task, User } from './api';
 import { applyAppearance, copyText, dismissToast, toast, useToasts } from './lib';
-import { AppearanceDialog } from './components/AppearanceDialog';
-import { Assistant } from './components/Assistant';
-import { Admin } from './pages/Admin';
-import { Login } from './pages/Login';
-import { MailPage } from './pages/Mail';
-import { Planner } from './pages/Planner';
-import { Settings } from './pages/Settings';
-import { Setup } from './pages/Setup';
+// 各页面按需加载：首次打开只下载外壳和当前页面，其他页面切过去时再下载（之后浏览器会缓存）
+const named = <K extends string>(load: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
+  lazy(() => load().then((m) => ({ default: m[name] })));
+const MailPage = named(() => import('./pages/Mail'), 'MailPage');
+const Planner = named(() => import('./pages/Planner'), 'Planner');
+const Settings = named(() => import('./pages/Settings'), 'Settings');
+const Admin = named(() => import('./pages/Admin'), 'Admin');
+const Login = named(() => import('./pages/Login'), 'Login');
+const Setup = named(() => import('./pages/Setup'), 'Setup');
+const SecurityPage = named(() => import('./pages/settings/Security'), 'SecurityPage');
+const Assistant = named(() => import('./components/Assistant'), 'Assistant');
+const AppearanceDialog = named(() => import('./components/AppearanceDialog'), 'AppearanceDialog');
+
+/** 页面还在下载时的占位 */
+const Loading = () => <div className="empty" style={{ height: '100%' }}>正在加载…</div>;
 
 const UserContext = createContext<User>(null!);
 export const useUser = () => useContext(UserContext);
@@ -83,7 +90,10 @@ function useServerEvents() {
     };
     es.onmessage = (e) => {
       const ev = JSON.parse(e.data);
-      if (ev.type === 'mail') {
+      if (ev.type === 'security-policy') {
+        void qc.invalidateQueries({ queryKey: ['me'] });
+        void qc.invalidateQueries({ queryKey: ['security'] });
+      } else if (ev.type === 'mail') {
         qc.invalidateQueries({ queryKey: ['messages'] });
         qc.invalidateQueries({ queryKey: ['accounts'] });
       } else if (ev.type === 'accounts') {
@@ -111,6 +121,47 @@ function useServerEvents() {
     };
     return () => es.close();
   }, [qc, navigate]);
+}
+
+/** 管理员要求开启两步验证、这个用户还没开：只显示安全设置，开启后自动进入 */
+function ForcedTwoFactor() {
+  const qc = useQueryClient();
+  const site = useSite();
+  // 等待设置时没有邮件事件流。仅当管理员撤销要求时退出，不能打断恢复码弹窗。
+  const policy = useQuery({
+    queryKey: ['forced-policy'],
+    queryFn: () => api<{ required: boolean }>('/me/security'),
+    refetchInterval: 15_000,
+    refetchOnWindowFocus: 'always',
+    gcTime: 0,
+  });
+  useEffect(() => {
+    if (policy.data?.required === false) void qc.invalidateQueries({ queryKey: ['me'] });
+  }, [policy.data?.required, qc]);
+  const logout = async () => {
+    await api('/auth/logout', { method: 'POST' });
+    qc.clear();
+    location.href = '/';
+  };
+  return (
+    <div className="forced-2fa">
+      <div className="forced-2fa-inner">
+        <div className="forced-2fa-head">
+          <img src={site?.hasLogo ? '/api/site/logo' : '/logo.svg'} alt="" />
+          <div className="grow">
+            <h2>先开启两步验证</h2>
+            <div className="muted small">根据 {site?.name} 的安全策略，你的账号需要开启两步验证。</div>
+          </div>
+          <button className="btn sm ghost" onClick={logout}>
+            退出登录
+          </button>
+        </div>
+        <Suspense fallback={<div className="muted">加载中…</div>}>
+          <SecurityPage />
+        </Suspense>
+      </div>
+    </div>
+  );
 }
 
 function Shell({ user }: { user: User }) {
@@ -150,6 +201,7 @@ function Shell({ user }: { user: User }) {
         </NavLink>
       </nav>
       <main className="main">
+        <Suspense fallback={<Loading />}>
         <Routes>
           <Route path="/mail" element={<MailPage />} />
           <Route path="/planner" element={<Planner />} />
@@ -157,9 +209,12 @@ function Shell({ user }: { user: User }) {
           {user.adminPath && <Route path={`/${user.adminPath}/:section?`} element={<Admin />} />}
           <Route path="*" element={<Navigate to="/mail" replace />} />
         </Routes>
+        </Suspense>
       </main>
-      {assistant && <Assistant onClose={() => setAssistant(false)} />}
-      {look && <AppearanceDialog onClose={() => setLook(false)} />}
+      <Suspense fallback={null}>
+        {assistant && <Assistant onClose={() => setAssistant(false)} />}
+        {look && <AppearanceDialog onClose={() => setLook(false)} />}
+      </Suspense>
     </div>
   );
 }
@@ -172,6 +227,7 @@ export function App() {
     staleTime: Infinity,
   });
   const user = me.data;
+
   const siteAccent = useSite()?.accent;
   const needSetup = !!useAuthStatus().data?.setup;
 
@@ -187,7 +243,9 @@ export function App() {
   if (needSetup)
     return (
       <>
-        <Setup />
+        <Suspense fallback={<Loading />}>
+          <Setup />
+        </Suspense>
         <Toasts />
       </>
     );
@@ -195,9 +253,7 @@ export function App() {
   return (
     <>
       {user ? (
-        <UserContext.Provider value={user}>
-          <Shell user={user} />
-        </UserContext.Provider>
+        <UserContext.Provider value={user}>{user.mustSetup2fa ? <ForcedTwoFactor /> : <Shell user={user} />}</UserContext.Provider>
       ) : me.isError ? (
         <div className="empty">
           无法连接服务器
@@ -206,7 +262,9 @@ export function App() {
           </button>
         </div>
       ) : (
-        <Login />
+        <Suspense fallback={<Loading />}>
+          <Login />
+        </Suspense>
       )}
       <Toasts />
     </>

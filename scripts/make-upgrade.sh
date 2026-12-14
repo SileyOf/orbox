@@ -32,7 +32,8 @@ while IFS= read -r f; do
 done < "$OUT/changed.txt"
 
 # 本次版本的更新说明：CHANGELOG 里目标版本那一节
-awk -v v="## $TO" '$0==v{p=1;print;next} /^## /{p=0} p' CHANGELOG.md > "$OUT/NOTES.md"
+awk -v v="$TO" '$1=="##" {p=("v" $2 == "v" v)} p' CHANGELOG.md > "$OUT/NOTES.md"
+[ -s "$OUT/NOTES.md" ] || { echo "CHANGELOG.md 缺少 $TO 的更新说明" >&2; exit 1; }
 
 sed -e "s/@FROM@/$FROM/g" -e "s/@TO@/$TO/g" scripts/upgrade.sh.in > "$OUT/upgrade.sh"
 chmod +x "$OUT/upgrade.sh"

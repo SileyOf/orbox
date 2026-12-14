@@ -9,9 +9,10 @@ import { discordInviteUrl } from '../bots/discord.js';
 import { botStatus, restartBot } from '../bots/hub.js';
 import { APP_VERSION, config, normalizeUrl, saveConfig } from '../config.js';
 import { hashPassword } from '../crypto.js';
-import { exec, one, query } from '../db.js';
+import { exec, getPool, one, query } from '../db.js';
+import { tickets } from './security.js';
 import { logFile, recentLogs } from '../log.js';
-import { disconnect } from '../events.js';
+import { disconnect, recheckPolicy } from '../events.js';
 import { startAccount, stopAccount } from '../mail/manager.js';
 import { oauthRedirectUri } from '../mail/oauth.js';
 import { mailerReady, sendSystemMail } from '../mailer.js';
@@ -121,7 +122,13 @@ export async function adminRoutes(app: FastifyInstance) {
     try {
       const patch = siteSchema.partial().parse(req.body);
       if (patch.emailVerification === 'required' && !mailerReady()) return reply.code(400).send({ error: '请先在 集成 → 系统邮件 里配置发信，才能要求验证邮箱' });
-      return await saveSite(patch);
+      // 强制两步验证之前，管理员自己得先开着，否则一保存自己就被拦在外面
+      if (patch.require2fa && patch.require2fa !== 'off' && !req.user.twoFactor)
+        return reply.code(400).send({ error: '请先在 设置 → 安全 里为自己开启两步验证，再要求其他人开启' });
+      const previous = siteConfig().require2fa;
+      const saved = await saveSite(patch);
+      if (saved.require2fa !== previous) recheckPolicy();
+      return saved;
     } catch (e: any) {
       return reply.code(400).send({ error: e.issues?.[0]?.message || e.message });
     }
@@ -227,7 +234,8 @@ export async function adminRoutes(app: FastifyInstance) {
   app.get('/api/admin/users', async () => {
     const rows = await query<any>(
       `SELECT u.id, u.email, u.name, u.is_admin, u.disabled, u.perms, u.created_at, u.last_login_at,
-              u.email_verified_at IS NOT NULL AS verified, u.verify_pending, (u.totp_enabled OR u.email_otp) AS two_factor,
+              u.email_verified_at IS NOT NULL AS verified, u.verify_pending,
+              (u.totp_enabled OR u.email_otp OR EXISTS(SELECT 1 FROM passkeys p WHERE p.user_id = u.id)) AS two_factor,
               GREATEST(COALESCE(u.last_seen_at, u.last_login_at), COALESCE(u.last_login_at, u.last_seen_at)) AS last_seen_at,
               (SELECT COUNT(*) FROM accounts a WHERE a.user_id = u.id) AS accounts,
               (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > UTC_TIMESTAMP()) AS sessions,
@@ -257,9 +265,13 @@ export async function adminRoutes(app: FastifyInstance) {
       .partial()
       .parse(req.body);
     if (id === req.user.id && (body.isAdmin === false || body.disabled)) return reply.code(400).send({ error: '不能取消自己的管理员身份或停用自己' });
+    if (id === req.user.id && body.reset2fa) return reply.code(400).send({ error: '请在设置 → 安全里管理自己的两步验证' });
     if (!(await one('SELECT id FROM users WHERE id = ?', [id]))) return reply.code(404).send({ error: '用户不存在' });
     if (body.email && (await one('SELECT id FROM users WHERE email = ? AND id <> ?', [body.email, id]))) return reply.code(400).send({ error: '这个邮箱已被其他用户使用' });
-    if (body.isAdmin !== undefined) await exec('UPDATE users SET is_admin = ? WHERE id = ?', [+body.isAdmin, id]);
+    if (body.isAdmin !== undefined) {
+      await exec('UPDATE users SET is_admin = ? WHERE id = ?', [+body.isAdmin, id]);
+      if (siteConfig().require2fa === 'admins') recheckPolicy(id);
+    }
     if (body.disabled !== undefined) {
       await exec('UPDATE users SET disabled = ? WHERE id = ?', [+body.disabled, id]);
       // 停用：下线、断开实时连接、停止同步他的邮箱；重新启用时恢复同步
@@ -279,7 +291,21 @@ export async function adminRoutes(app: FastifyInstance) {
     if (body.verified !== undefined)
       await exec('UPDATE users SET email_verified_at = IF(?, COALESCE(email_verified_at, UTC_TIMESTAMP()), NULL), verify_pending = 0 WHERE id = ?', [+body.verified, id]);
     if (body.reset2fa) {
-      await exec('UPDATE users SET totp_enabled = 0, totp_secret_enc = NULL, email_otp = 0, recovery_codes = NULL WHERE id = ?', [id]);
+      const db = await getPool().getConnection();
+      try {
+        await db.beginTransaction();
+        await db.query('UPDATE users SET totp_enabled = 0, totp_secret_enc = NULL, email_otp = 0, recovery_codes = NULL WHERE id = ?', [id]);
+        await db.query('DELETE FROM passkeys WHERE user_id = ?', [id]);
+        await db.query('DELETE FROM sessions WHERE user_id = ?', [id]);
+        await db.commit();
+      } catch (error) {
+        await db.rollback();
+        throw error;
+      } finally {
+        db.release();
+      }
+      for (const [key, ticket] of tickets) if (ticket.userId === id) tickets.delete(key);
+      disconnect(id);
       console.log(`[admin] ${req.user.email} 关闭了用户 ${id} 的两步验证`);
     }
     return { ok: true };

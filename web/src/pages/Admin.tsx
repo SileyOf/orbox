@@ -152,6 +152,7 @@ interface SiteConfig {
   adminPath: string;
   registration: 'open' | 'invite' | 'closed';
   emailVerification: 'off' | 'required';
+  require2fa: 'off' | 'admins' | 'all';
   defaultTimezone: string;
   shareAi: boolean;
   defaultPerms: Perms;
@@ -417,13 +418,13 @@ function UserDialog({ user, defaults, self, onClose, onChanged }: { user: AdminU
                   className="btn ghost sm"
                   title="用户手机丢了、恢复码也没了的时候用"
                   onClick={() =>
-                    confirm(`关闭 ${user.email} 的两步验证？之后他只用密码就能登录，请确认是本人提出的要求。`) &&
+                    confirm(`重置 ${user.email} 的两步验证？这会删除所有通行密钥、动态码和恢复码，并退出所有设备。若站点要求两步验证，用户下次登录时需重新设置。请先核实本人身份。`) &&
                     api(`/admin/users/${user.id}`, { method: 'PATCH', body: { reset2fa: true } })
-                      .then(() => (toast('已关闭他的两步验证'), onChanged(), onClose()))
+                      .then(() => (toast('已重置两步验证'), onChanged(), onClose()))
                       .catch(toastError)
                   }
                 >
-                  <ShieldOff size={14} /> 关闭两步验证
+                  <ShieldOff size={14} /> 重置两步验证
                 </button>
               )}
               {!user.verified && (
@@ -465,6 +466,7 @@ function UsersPage() {
   const invites = useQuery({ queryKey: ['admin-invites'], queryFn: () => api<{ code: string; note: string; used_at: string | null; used_by_email: string | null; expires_at: string | null }[]>('/admin/invites') });
   const [note, setNote] = useState('');
   const [days, setDays] = useState(7);
+  const [savingPolicy, setSavingPolicy] = useState(false);
 
   const setSite = (patch: Partial<SiteConfig>) =>
     api<SiteConfig>('/admin/site', { method: 'PUT', body: patch }).then((s) => qc.setQueryData(['admin-site'], s)).catch(toastError);
@@ -493,6 +495,28 @@ function UsersPage() {
               <Switch checked={site.data?.emailVerification === 'required'} onChange={(v) => setSite({ emailVerification: v ? 'required' : 'off' })} />
             </Setting>
           )}
+        </div>
+      </Section>
+      <Section title="登录安全">
+        <div className="card">
+          <Setting title="强制两步验证" hint={me.twoFactor
+            ? '未开启的用户需要先设置通行密钥、动态码或邮箱验证码，才能继续使用。已开启的用户不受影响。'
+            : '请先在「设置 → 安全」为自己开启两步验证，再要求其他人开启。'}>
+            <div className="tabs" role="group" aria-label="强制两步验证">
+              {(['off', 'admins', 'all'] as const).map((mode) => (
+                <button key={mode} type="button" aria-pressed={site.data?.require2fa === mode}
+                  className={site.data?.require2fa === mode ? 'active' : ''}
+                  disabled={!site.data || savingPolicy || (mode !== 'off' && !me.twoFactor)}
+                  onClick={() => {
+                    if (mode === site.data?.require2fa) return;
+                    setSavingPolicy(true);
+                    void setSite({ require2fa: mode }).finally(() => setSavingPolicy(false));
+                  }}>
+                  {{ off: '不强制', admins: '仅管理员', all: '所有用户' }[mode]}
+                </button>
+              ))}
+            </div>
+          </Setting>
         </div>
       </Section>
       {site.data?.registration === 'invite' && (

@@ -289,9 +289,11 @@ export async function runSetup(webDist: string): Promise<void> {
   const notInstalled = { error: 'Orbox 还没有完成安装', setup: true };
   if (existsSync(webDist)) {
     await app.register(fastifyStatic, { root: webDist });
-    app.setNotFoundHandler((req, reply) =>
-      req.url.startsWith('/api/') || req.url.startsWith('/mcp') ? reply.code(503).send(notInstalled) : reply.header('Cache-Control', 'no-cache').sendFile('index.html'),
-    );
+    app.setNotFoundHandler((req, reply) => {
+      if (req.url.startsWith('/assets/')) return reply.code(404).send();
+      if (req.url.startsWith('/api/') || req.url.startsWith('/mcp')) return reply.code(503).send(notInstalled);
+      return reply.header('Cache-Control', 'no-cache').sendFile('index.html');
+    });
   } else {
     app.setNotFoundHandler((_req, reply) => reply.code(503).send(notInstalled));
   }

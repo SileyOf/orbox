@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Copy, KeyRound, Laptop, Lock, Mail, RefreshCw, ShieldCheck, Smartphone } from 'lucide-react';
+import { Copy, Fingerprint, KeyRound, Laptop, Lock, Mail, Pencil, Plus, RefreshCw, ShieldAlert, ShieldCheck, Smartphone, Trash2 } from 'lucide-react';
+import { browserSupportsWebAuthn, startRegistration } from '@simplewebauthn/browser';
 import QRCode from 'qrcode';
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
@@ -19,6 +20,18 @@ interface SecurityInfo {
   totp: boolean;
   emailOtp: boolean;
   recoveryLeft: number;
+  passkeys: number;
+  /** 站点要求开启两步验证 */
+  required: boolean;
+}
+
+interface Passkey {
+  id: number;
+  name: string;
+  /** 在 iCloud 钥匙串、Google 密码管理器等之间同步 */
+  synced: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
 }
 
 /** 等待输入密码后执行的操作 */
@@ -38,12 +51,25 @@ export function SecurityPage() {
     await sec.refetch();
     qc.setQueryData(['me'], await api<User>('/me'));
   };
-  const twoFactor = !!(s?.totp || s?.emailOtp);
+  // 更新 me 会卸载强制设置页。首次启用时必须等用户保存完一次性恢复码。
+  const finishSetup = (recovery?: string[] | null) => {
+    if (recovery?.length) setCodes(recovery);
+    else void refresh().catch(toastError);
+  };
+  const twoFactor = !!(s?.totp || s?.emailOtp || s?.passkeys);
+  /** 剩下的两步验证方式数量：站点强制时不能把最后一种关掉 */
+  const methodsOn = (s?.totp ? 1 : 0) + (s?.emailOtp ? 1 : 0) + (s?.passkeys ?? 0);
+  const lockedLast = !!s?.required && methodsOn <= 1;
 
   const noMailer = '需要管理员先在后台配置系统发信';
 
   return (
     <>
+      {s?.required && !twoFactor && (
+        <div className="banner warn">
+          <ShieldAlert size={16} /> 管理员要求开启两步验证。在下面任选一种方式开启后才能继续使用。最推荐通行密钥或动态码 App。
+        </div>
+      )}
       <Section
         id="sec-email"
         icon={Mail}
@@ -79,10 +105,15 @@ export function SecurityPage() {
         icon={ShieldCheck}
         title="两步验证"
         defaultOpen
-        summary={s ? (twoFactor ? `已开启 · ${[s.totp && '动态码', s.emailOtp && '邮箱验证码'].filter(Boolean).join('、')}` : '未开启') : ''}
-        hint="开启后，登录时除了密码还要再输入一个验证码。即使密码泄露，别人也登录不了。"
+        summary={s ? (twoFactor ? `已开启 · ${[s.passkeys && `通行密钥 ${s.passkeys} 个`, s.totp && '动态码', s.emailOtp && '邮箱验证码'].filter(Boolean).join('、')}` : '未开启') : ''}
+        hint="用密码登录时还需要验证第二步。也可以用通行密钥直接登录。"
       >
         <div className="card">
+          <Passkeys
+            onChanged={finishSetup}
+            askPassword={setAsk}
+            canRemoveLast={!lockedLast}
+          />
           <Setting
             title={<><Smartphone size={14} style={{ verticalAlign: -2 }} /> 动态码 App</>}
             hint="用 Google Authenticator、Microsoft Authenticator、1Password 等 App 生成 6 位动态码，不依赖网络和邮件，最可靠"
@@ -90,6 +121,8 @@ export function SecurityPage() {
             {s?.totp ? (
               <button
                 className="btn sm"
+                disabled={lockedLast}
+                title={lockedLast ? '管理员要求开启两步验证，至少要保留一种方式' : ''}
                 onClick={() =>
                   setAsk({
                     title: '关闭动态码',
@@ -124,16 +157,15 @@ export function SecurityPage() {
           >
             <Switch
               checked={!!s?.emailOtp}
-              disabled={!s || (!s.emailOtp && (!s.mailer || !s.emailVerified))}
+              disabled={!s || (!s.emailOtp && (!s.mailer || !s.emailVerified)) || (s.emailOtp && lockedLast)}
               onChange={(enabled) =>
                 setAsk({
                   title: enabled ? '开启邮箱验证码' : '关闭邮箱验证码',
                   confirm: enabled ? '开启' : '关闭',
                   run: (password) =>
                     api<{ recoveryCodes: string[] | null }>('/me/2fa/email', { body: { enabled, password } }).then((r) => {
-                      if (r.recoveryCodes) setCodes(r.recoveryCodes);
                       toast(enabled ? '邮箱验证码已开启' : '邮箱验证码已关闭');
-                      return refresh();
+                      finishSetup(r.recoveryCodes);
                     }),
                 })
               }
@@ -162,9 +194,11 @@ export function SecurityPage() {
         </div>
       </Section>
 
-      <Section id="sec-password" icon={Lock} title="登录密码" summary="修改后其他设备会自动下线">
-        <PasswordForm />
-      </Section>
+      {!user.mustSetup2fa && (
+        <Section id="sec-password" icon={Lock} title="登录密码" summary="修改后其他设备会自动下线">
+          <PasswordForm />
+        </Section>
+      )}
 
       <Sessions />
 
@@ -183,14 +217,99 @@ export function SecurityPage() {
           onClose={() => setTotp(null)}
           onDone={(recovery) => {
             setTotp(null);
-            if (recovery) setCodes(recovery);
             toast('动态码已开启');
-            void refresh();
+            finishSetup(recovery);
           }}
         />
       )}
-      {codes && <RecoveryDialog codes={codes} onClose={() => setCodes(null)} />}
+      {codes && <RecoveryDialog codes={codes} onClose={() => { setCodes(null); finishSetup(); }} />}
       {emailDialog && s && <EmailDialog mode={emailDialog} current={s.email} onClose={() => setEmailDialog(null)} onDone={() => (setEmailDialog(null), void refresh())} />}
+    </>
+  );
+}
+
+/** 通行密钥列表：添加、改名、删除 */
+function Passkeys(props: { onChanged: (codes?: string[] | null) => void; askPassword: (a: Ask) => void; canRemoveLast: boolean }) {
+  const list = useQuery({ queryKey: ['passkeys'], queryFn: () => api<Passkey[]>('/me/passkeys') });
+  const keys = list.data || [];
+  const supported = browserSupportsWebAuthn();
+  const done = (recovery?: string[] | null) => (list.refetch(), props.onChanged(recovery));
+
+  const add = () =>
+    props.askPassword({
+      title: '添加通行密钥',
+      hint: '接下来浏览器会请你用指纹、面容、设备密码或另一部手机确认。',
+      confirm: '下一步',
+      run: async (password) => {
+        const { options } = await api<{ options: any }>('/me/passkeys/options', { body: { password } });
+        let response;
+        try {
+          response = await startRegistration({ optionsJSON: options });
+        } catch (e) {
+          // 用户在系统弹窗里点了取消
+          if ((e as Error).name === 'NotAllowedError' || (e as Error).name === 'AbortError') return;
+          if ((e as Error).name === 'InvalidStateError') throw new Error('这台设备上已经有这个账号的通行密钥了');
+          throw e;
+        }
+        const r = await api<{ recoveryCodes: string[] | null }>('/me/passkeys', { body: { response } });
+        toast('通行密钥已添加，下次可以直接用它登录');
+        done(r.recoveryCodes);
+      },
+    });
+
+  const rename = (k: Passkey) => {
+    const name = prompt('通行密钥的名称', k.name);
+    if (name && name.trim() && name !== k.name)
+      api(`/me/passkeys/${k.id}`, { method: 'PATCH', body: { name: name.trim() } })
+        .then(() => list.refetch())
+        .catch(toastError);
+  };
+
+  const remove = (k: Passkey) =>
+    props.askPassword({
+      title: `删除「${k.name}」`,
+      hint: '删除后这把通行密钥不能再登录。设备里保存的那一份可以在系统的密码管理里手动删掉。',
+      confirm: '删除',
+      run: (password) => api(`/me/passkeys/${k.id}/delete`, { body: { password } }).then(() => (toast('已删除'), done())),
+    });
+
+  return (
+    <>
+      <Setting
+        title={<><Fingerprint size={14} style={{ verticalAlign: -2 }} /> 通行密钥</>}
+        hint={
+          supported
+            ? '用手机或电脑的指纹、面容登录，不用输密码，也不怕钓鱼网站。可以在 iPhone、Mac、Android、Windows 上分别添加'
+            : '这个浏览器不支持通行密钥，请换用较新的 Chrome、Safari、Edge 或 Firefox'
+        }
+      >
+        <button className="btn sm accent" disabled={!supported} onClick={add}>
+          <Plus size={14} /> 添加
+        </button>
+      </Setting>
+      {keys.map((k) => (
+        <div className="setting passkey-row" key={k.id}>
+          <div>
+            <div>
+              {k.name} {k.synced && <span className="chip" style={{ height: 20 }} title="会在你的设备之间同步（iCloud 钥匙串、Google 密码管理器等）">已同步</span>}
+            </div>
+            <div className="muted small">
+              添加于 {new Date(k.createdAt).toLocaleDateString()} · {k.lastUsedAt ? `最近使用 ${new Date(k.lastUsedAt).toLocaleString()}` : '还没用过'}
+            </div>
+          </div>
+          <button className="icon-btn" title="改名" onClick={() => rename(k)}>
+            <Pencil size={15} />
+          </button>
+          <button
+            className="icon-btn"
+            title={!props.canRemoveLast && keys.length === 1 ? '管理员要求开启两步验证，至少要保留一种方式' : '删除'}
+            disabled={!props.canRemoveLast && keys.length === 1}
+            onClick={() => remove(k)}
+          >
+            <Trash2 size={15} />
+          </button>
+        </div>
+      ))}
     </>
   );
 }

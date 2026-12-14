@@ -2,6 +2,7 @@ import type { ServerResponse } from 'node:http';
 
 // 进程内事件总线：把服务端变化通过 SSE 推给该用户所有打开的页面
 export type AppEvent =
+  | { type: 'security-policy' }
   | { type: 'mail'; accountId: number; folderId?: number }
   | { type: 'new-mail'; id: number; from: string; subject: string; code: string | null }
   | { type: 'outbox' }
@@ -18,7 +19,7 @@ export function subscribe(userId: number, res: ServerResponse): () => void {
   set.add(res);
   return () => {
     set.delete(res);
-    if (!set.size) clients.delete(userId);
+    if (!set.size && clients.get(userId) === set) clients.delete(userId);
   };
 }
 
@@ -26,6 +27,14 @@ export function subscribe(userId: number, res: ServerResponse): () => void {
 export function disconnect(userId: number): void {
   for (const res of clients.get(userId) || []) res.end();
   clients.delete(userId);
+}
+
+/** 让浏览器重新读取当前用户；旧的事件流不能继续推送邮件和验证码。 */
+export function recheckPolicy(id?: number) {
+  for (const userId of id === undefined ? [...clients.keys()] : [id]) {
+    emit(userId, { type: 'security-policy' });
+    disconnect(userId);
+  }
 }
 
 export function emit(userId: number, event: AppEvent): void {

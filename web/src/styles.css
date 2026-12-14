@@ -640,8 +640,16 @@ h1, h2, h3 { margin: 0; font-weight: 650; letter-spacing: -0.01em; }
 /* ---------- 登录页：两步验证、找回密码 ---------- */
 .auth-links { display: flex; align-items: center; font-size: 13px; }
 .link-btn { border: 0; background: none; padding: 0 2px; color: var(--accent-ink); cursor: pointer; font: inherit; text-decoration: underline; text-underline-offset: 2px; }
-.auth-methods { display: flex; }
-.auth-methods button { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+.auth-methods { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.auth-methods button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding-inline: 4px; min-height: 38px; height: auto; }
+.auth-methods button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+@media (max-width: 480px) {
+  .auth-card { padding: 22px 16px; grid-template-columns: minmax(0, 1fr); }
+  .setting:has(> .tabs[aria-label="强制两步验证"]) { flex-direction: column; align-items: stretch; }
+  .tabs[aria-label="强制两步验证"] button { flex: 1; padding-inline: 3px; min-height: 40px; height: auto; }
+  .forced-2fa, .forced-2fa-inner { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+  .forced-2fa .dialog-foot { flex-wrap: wrap; }
+}
 .auth-code { font: 600 17px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .14em; text-align: center; height: 44px; }
 .auth-code::placeholder { letter-spacing: 0; font: 400 13.5px/1 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; }
 
@@ -667,3 +675,74 @@ h1, h2, h3 { margin: 0; font-weight: 650; letter-spacing: -0.01em; }
 .totp-qr img { width: 180px; height: 180px; border-radius: 10px; background: #fff; padding: 8px; border: 1px solid var(--line); }
 .totp-secret { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .08em; word-break: break-all; text-align: center; user-select: all; }
 .nav-dot { width: 7px; height: 7px; border-radius: 50%; background: #e9bf36; margin-left: auto; }
+
+.passkey-row { padding-left: 22px; }
+.banner.warn svg { flex: none; }
+.forced-2fa { min-height: 100dvh; display: grid; place-items: start center; padding: 32px 16px; }
+.forced-2fa-inner { width: min(720px, 100%); display: grid; gap: 12px; }
+.forced-2fa-head { display: flex; align-items: center; gap: 12px; padding: 4px 4px 8px; }
+.forced-2fa-head img { width: 40px; height: 40px; }
+
+/* 手机邮件：左滑只揭示操作，归档须另点按钮。 */
+.mail-swipe { display: contents; }
+.swipe-archive { display: none; }
+@media (max-width: 900px) {
+  .mail .list-scroll { overflow-x: hidden; }
+  .mail-swipe { display: block; position: relative; touch-action: pan-y pinch-zoom; transition: transform .16s ease-out; }
+  .mail-swipe.swiping { transition: none; }
+  .swipe-archive {
+    position: absolute; inset: 0 auto 0 100%; display: grid; align-content: center; justify-items: center; gap: 4px;
+    border: 0; background: var(--accent); color: var(--on-accent); font-size: 13px; font-weight: 600;
+  }
+
+  /* 底栏已有底部安全区；抽屉独立覆盖整个屏幕。 */
+  .mail { padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+  .mail .side {
+    max-width: 92vw; padding-top: calc(14px + env(safe-area-inset-top));
+    padding-left: calc(10px + env(safe-area-inset-left)); padding-bottom: calc(14px + env(safe-area-inset-bottom));
+  }
+  .mail .side-item, .mail .side > .btn { height: 44px; }
+  .mail .list-head { padding: 8px 12px 4px 6px; }
+  .mail .search { min-width: 0; }
+  .mail .search .input { height: 44px; font-size: 16px; }
+  .mail .search svg { top: 14px; }
+  .mail .list-title { align-items: center; padding: 0 12px 4px 6px; gap: 4px; min-height: 48px; }
+  .mail .list-title :is(h2, span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mail :is(.list-head, .bulk, .reader-bar) .icon-btn, .mail .select-all { width: 44px; height: 44px; flex: none; }
+  .mail .select-all input, .mail .msg-mark input { width: 18px; height: 18px; }
+  .mail .msg { grid-template-columns: 44px minmax(0, 1fr); padding-left: 6px; gap: 4px; }
+  .mail .msg-mark { height: 44px; }
+  .mail .msg-mark input { display: block; }
+  .mail .msg-mark .dot { display: none; }
+  .mail .list-pane:not(.selecting) .msg.unread .msg-mark input:not(:checked) {
+    appearance: none; background: radial-gradient(circle, var(--accent-ink) 4px, transparent 4.5px);
+  }
+  .mail .list-scroll:not(:has(.empty)) { padding-bottom: 80px; }
+  .mail .list-pane:has(.revealed, .swiping) .fab, .mail .selecting :is(.fab, .list-head) { display: none; }
+  .mail .bulk {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); justify-items: center;
+    padding: 8px 6px 3px; gap: 4px 0;
+  }
+  .mail .bulk .grow { grid-column: span 3; }
+  .mail .bulk .btn { height: 44px; }
+  .mail .bulk .icon-btn { order: 1; }
+
+  .mail .reader-bar {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); justify-items: center;
+    flex: none; padding: 4px 6px; gap: 4px 0;
+  }
+  .mail .reader-bar > .grow, .mail .reader-bar:not(.expanded) .reader-extra { display: none; }
+  .mail .reader-more { grid-column: 6; }
+  .mail .reader-more[aria-expanded='true'] { background: var(--accent-soft); color: var(--accent-ink); }
+  .mail .reader-extra { order: 1; }
+  .mail .reader-bar > .btn { order: 2; grid-column: 1 / -1; justify-self: stretch; height: 44px; }
+  .mail .reader-bar .menu-pop {
+    top: 100%; left: 50%; right: auto; transform: translateX(-50%); overflow-y: auto;
+    max-height: calc(100dvh - 170px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  }
+  .mail .reader-bar .menu-pop button { min-height: 44px; }
+  .mail .reader-meta { overflow-wrap: anywhere; }
+  .mail .reader-subject:not(.expanded) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+  .mail .reader-subject:has(+ .subject-toggle) { margin-bottom: 0; }
+  .mail .subject-toggle { height: 44px; color: var(--accent-ink); margin: 0 0 8px -10px; }
+}

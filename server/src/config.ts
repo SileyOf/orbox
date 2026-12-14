@@ -26,7 +26,7 @@ let saved = readSaved();
 const env = process.env;
 
 export const APP_NAME = 'Orbox';
-export const APP_VERSION = '0.7.0';
+export const APP_VERSION = '0.8.0';
 
 export const config = {
   port: Number(process.env.PORT || 8787),

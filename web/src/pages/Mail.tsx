@@ -2,7 +2,7 @@ import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-quer
 import type { InfiniteData } from '@tanstack/react-query';
 import {
   AlarmClock, AlertOctagon, Archive, ArrowLeft, AtSign, BellOff, CalendarPlus, Clock, Copy, File, FolderInput, KeyRound, MailCheck, PenSquare, Search as SearchIcon, ShieldAlert, Star as StarIcon, Folder as FolderIcon, Forward, Inbox, Mail, MailOpen,
-  Menu, Paperclip, PenLine, RefreshCw, Reply, ReplyAll, Search, Send, Star, Trash2,
+  Ellipsis, Menu, Paperclip, PenLine, RefreshCw, Reply, ReplyAll, Search, Send, Star, Trash2,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -17,6 +17,7 @@ import type { MenuItem } from '../components/ContextMenu';
 import { useSelection } from '../hooks/useSelection';
 import { Conversation } from '../components/Conversation';
 import { LinksPanel } from '../components/LinksPanel';
+import { MailSwipeRow } from '../components/MailSwipeRow';
 import { MessageBody, sanitizeForEditor } from '../components/MessageBody';
 import { copyText, dueLabel, escapeHtml, fileSize, fullDate, shortDate, toast, toastError } from '../lib';
 
@@ -76,6 +77,7 @@ export function MailPage() {
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [drawer, setDrawer] = useState(false);
   const [snoozeMenu, setSnoozeMenu] = useState(false);
+  const [moreActions, setMoreActions] = useState(false);
   const outbox = useQuery({ queryKey: ['outbox'], queryFn: () => api<OutboxItem[]>('/outbox') });
   const [searchText, setSearchText] = useState(params.get('q') || '');
   const searchRef = useRef<HTMLInputElement>(null);
@@ -85,6 +87,11 @@ export function MailPage() {
   const accountId = Number(params.get('a')) || undefined;
   const q = params.get('q') || '';
   const openId = Number(params.get('open')) || undefined;
+
+  useEffect(() => {
+    setMoreActions(false);
+    setSnoozeMenu(false);
+  }, [openId]);
 
   const go = (next: Record<string, string | number | undefined>) => {
     const p = new URLSearchParams();
@@ -96,7 +103,8 @@ export function MailPage() {
   const open = (id?: number) => {
     const p = new URLSearchParams(params);
     id ? p.set('open', String(id)) : p.delete('open');
-    setParams(p);
+    // 手机阅读页内切换邮件或返回，不让后退键再次打开上一封。
+    setParams(p, { replace: !!openId && matchMedia('(max-width: 900px)').matches });
   };
 
   // 搜索结果总是逐封列出，其余视图按设置折叠成会话
@@ -122,6 +130,25 @@ export function MailPage() {
   const sel = useSelection(useMemo(() => (view === 'outbox' ? [] : items.map((m) => m.id)), [items, view]), listRef);
   const { selected } = sel;
   const setSelected = sel.setSelected;
+  const [revealedId, setRevealedId] = useState<number | null>(null);
+
+  useEffect(() => {
+    setRevealedId(null);
+  }, [params, selected.size]);
+
+  useEffect(() => {
+    if (revealedId === null) return;
+    const close = () => setRevealedId(null);
+    const outside = (e: PointerEvent) => {
+      if (!(e.target as Element).closest('.mail-swipe.revealed')) close();
+    };
+    document.addEventListener('pointerdown', outside, true);
+    window.addEventListener('resize', close);
+    return () => {
+      document.removeEventListener('pointerdown', outside, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [revealedId]);
 
   const message = useQuery({
     queryKey: ['message', openId],
@@ -147,11 +174,11 @@ export function MailPage() {
   }
 
   async function move(ids: number[], to: 'archive' | 'trash' | 'junk' | 'inbox' | number) {
-    // 当前打开的邮件被移走后，自动跳到列表里的下一封
+    // 手机上回到列表，避免把下一封也自动标为已读；桌面继续连读。
     if (openId && ids.includes(openId)) {
       const rest = items.filter((m) => !ids.includes(m.id) || m.id === openId);
       const i = rest.findIndex((m) => m.id === openId);
-      open((rest[i + 1] || rest[i - 1])?.id);
+      open(matchMedia('(max-width: 900px)').matches ? undefined : (rest[i + 1] || rest[i - 1])?.id);
     }
     patchLists((list) => list.filter((m) => !ids.includes(m.id)));
     setSelected(new Set());
@@ -371,6 +398,7 @@ export function MailPage() {
   const inboxUnread = accounts.flatMap((a) => a.folders).filter((f) => f.role === 'inbox').reduce((n, f) => n + f.unread, 0);
   const selectedIds = [...selected];
   const inTrash = folder?.role === 'trash';
+  const back = <button className="icon-btn only-mobile" onClick={() => open()} title="返回" aria-label="返回邮件列表"><ArrowLeft size={19} /></button>;
 
   return (
     <div className={`mail${openId ? ' reading' : ''}${drawer ? ' drawer' : ''}`}>
@@ -463,6 +491,7 @@ export function MailPage() {
           ref={listRef}
           className={`list-scroll${sel.dragging ? ' selecting-drag' : ''}`}
           onScroll={(e) => {
+            if (revealedId !== null) setRevealedId(null);
             const el = e.currentTarget;
             if (el.scrollHeight - el.scrollTop - el.clientHeight < 400 && list.hasNextPage && !list.isFetchingNextPage) list.fetchNextPage();
           }}
@@ -491,8 +520,14 @@ export function MailPage() {
           {view !== 'outbox' && items.map((m, index) => {
             const outgoing = m.folder_role === 'sent' || m.folder_role === 'drafts';
             return (
-              <div
+              <MailSwipeRow
                 key={m.id}
+                revealed={revealedId === m.id}
+                onReveal={(show) => setRevealedId(show ? m.id : null)}
+                onArchive={selected.size || sel.dragging || outgoing || m.folder_role === 'archive' ? undefined : () => {
+                  setRevealedId(null);
+                  void move([m.id], 'archive');
+                }}
                 data-index={index}
                 className={`msg${m.seen && !m.thread_unread ? '' : ' unread'}${m.id === openId ? ' active' : ''}${selected.has(m.id) ? ' selected' : ''}`}
                 onMouseDown={(e) => sel.onRowMouseDown(e, index)}
@@ -506,6 +541,7 @@ export function MailPage() {
                 <label className="msg-mark" onClick={(e) => e.stopPropagation()}>
                   <input
                     type="checkbox"
+                    aria-label="选择邮件"
                     checked={selected.has(m.id)}
                     onChange={() => sel.toggle(m.id)}
                   />
@@ -538,7 +574,7 @@ export function MailPage() {
                     {m.snippet || ' '}
                   </div>
                 </div>
-              </div>
+              </MailSwipeRow>
             );
           })}
           {list.isFetchingNextPage && <div className="muted small" style={{ padding: 16, textAlign: 'center' }}>加载中…</div>}
@@ -556,16 +592,16 @@ export function MailPage() {
       <section className="reader">
         {current ? (
           <>
-            <div className="reader-bar">
-              <button className="icon-btn only-mobile" onClick={() => open(undefined)} title="返回"><ArrowLeft size={19} /></button>
+            <div className={`reader-bar${moreActions ? ' expanded' : ''}`}>
+              {back}
               <button className="icon-btn" title="回复 (r)" onClick={() => startCompose('reply', current)}><Reply size={18} /></button>
-              <button className="icon-btn" title="回复全部 (a)" onClick={() => startCompose('replyAll', current)}><ReplyAll size={18} /></button>
-              <button className="icon-btn" title="转发 (f)" onClick={() => startCompose('forward', current)}><Forward size={18} /></button>
+              <button className="icon-btn reader-extra" title="回复全部 (a)" onClick={() => startCompose('replyAll', current)}><ReplyAll size={18} /></button>
+              <button className="icon-btn reader-extra" title="转发 (f)" onClick={() => startCompose('forward', current)}><Forward size={18} /></button>
               <span className="grow" />
               {current.folder_role === 'drafts' && (
                 <button className="btn sm accent" onClick={() => editDraft(current)}><PenSquare size={15} /> 继续编辑</button>
               )}
-              <div className="menu" onMouseLeave={() => setSnoozeMenu(false)}>
+              <div className="menu reader-extra" onMouseLeave={() => setSnoozeMenu(false)}>
                 <button className={`icon-btn${current.snoozed_until ? ' on' : ''}`} title="稍后处理" onClick={() => setSnoozeMenu(!snoozeMenu)}><AlarmClock size={18} /></button>
                 {snoozeMenu && (
                   <div className="card menu-pop">
@@ -576,19 +612,21 @@ export function MailPage() {
                   </div>
                 )}
               </div>
-              <button className="icon-btn" title="转为待办" onClick={() => toTask(current)}><CalendarPlus size={18} /></button>
+              <button className="icon-btn reader-extra" title="转为待办" onClick={() => toTask(current)}><CalendarPlus size={18} /></button>
               <button className={`icon-btn${current.flagged ? ' on' : ''}`} title="星标 (s)" onClick={() => setFlag([current.id], { flagged: !current.flagged })}>
                 <Star size={18} className={current.flagged ? 'star' : ''} />
               </button>
-              <button className="icon-btn" title="标为未读 (u)" onClick={() => (setFlag([current.id], { seen: false }), open(undefined))}><Mail size={18} /></button>
+              <button className="icon-btn reader-extra" title="标为未读 (u)" onClick={() => (setFlag([current.id], { seen: false }), open(undefined))}><Mail size={18} /></button>
               {current.folder_role !== 'archive' && current.folder_role !== 'sent' && (
                 <button className="icon-btn" title="归档 (e)" onClick={() => move([current.id], 'archive')}><Archive size={18} /></button>
               )}
               <button className="icon-btn" title={current.folder_role === 'trash' ? '彻底删除' : '删除 (#)'} onClick={() => move([current.id], 'trash')}><Trash2 size={18} /></button>
+              <button className="icon-btn only-mobile reader-more" title="更多操作" aria-expanded={moreActions}
+                onClick={() => { setMoreActions(!moreActions); setSnoozeMenu(false); }}><Ellipsis size={20} /></button>
             </div>
             <div className="reader-scroll" key={current.id}>
               <article className="reader-inner">
-                <h1 className="reader-subject">{current.subject || '(无主题)'}</h1>
+                <ReaderSubject text={current.subject || '(无主题)'} />
                 {current.thread_id && (
                   <Conversation threadId={current.thread_id} currentId={current.id} part="before" blockRemote={user.settings.blockRemoteImages} onOpen={(id) => open(id)} />
                 )}
@@ -645,14 +683,17 @@ export function MailPage() {
             </div>
           </>
         ) : (
-          <div className="empty">
-            {openId && message.isLoading ? '加载中…' : openId && message.isError ? '邮件不存在或已被移动' : (
-              <>
-                <MailOpen size={44} />
-                {inTrash ? '废纸篓里的邮件再次删除会被彻底清除' : '选择一封邮件开始阅读'}
-              </>
-            )}
-          </div>
+          <>
+            {openId && <div className="reader-bar only-mobile">{back}</div>}
+            <div className="empty">
+              {openId && message.isLoading ? '加载中…' : openId && message.isError ? '邮件不存在或已被移动' : (
+                <>
+                  <MailOpen size={44} />
+                  {inTrash ? '废纸篓里的邮件再次删除会被彻底清除' : '选择一封邮件开始阅读'}
+                </>
+              )}
+            </div>
+          </>
         )}
       </section>
 
@@ -667,6 +708,28 @@ export function MailPage() {
         />
       )}
     </div>
+  );
+}
+
+function ReaderSubject({ text }: { text: string }) {
+  const ref = useRef<HTMLHeadingElement>(null);
+  const [clipped, setClipped] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    const heading = ref.current!;
+    const observer = new ResizeObserver(() => setClipped(heading.scrollHeight > heading.clientHeight + 1));
+    observer.observe(heading);
+    return () => observer.disconnect();
+  }, [text]);
+  return (
+    <>
+      <h1 ref={ref} className={`reader-subject${expanded ? ' expanded' : ''}`}>{text}</h1>
+      {(clipped || expanded) && (
+        <button className="btn ghost sm only-mobile subject-toggle" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? '收起主题' : '展开主题'}
+        </button>
+      )}
+    </>
   );
 }
 

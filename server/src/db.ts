@@ -77,7 +77,7 @@ export async function one<T = any>(sql: string, params: Params = []): Promise<T 
   return rows[0];
 }
 
-export async function exec(sql: string, params: Params = []): Promise<ResultSetHeader> {
-  const [res] = await getPool().query<ResultSetHeader>(sql, params);
+export async function exec(sql: string, params: Params = [], db?: mysql.PoolConnection): Promise<ResultSetHeader> {
+  const [res] = await (db ?? getPool()).query<ResultSetHeader>(sql, params);
   return res;
 }

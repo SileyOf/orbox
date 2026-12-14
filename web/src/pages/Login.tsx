@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, KeyRound, Mail, ShieldCheck, Smartphone } from 'lucide-react';
+import { ArrowLeft, Fingerprint, KeyRound, Mail, ShieldCheck, Smartphone } from 'lucide-react';
+import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/browser';
 import { useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { ApiError, api } from '../api';
@@ -7,7 +8,7 @@ import type { SiteInfo, User } from '../api';
 import { useSite } from '../App';
 import { applyAppearance, toast } from '../lib';
 
-type Method = 'totp' | 'email' | 'recovery';
+type Method = 'passkey' | 'totp' | 'email' | 'recovery';
 interface Challenge {
   ticket: string;
   methods: Method[];
@@ -17,6 +18,7 @@ interface Challenge {
 type Mode = 'login' | 'register' | 'twofactor' | 'verify' | 'forgot' | 'reset';
 
 const METHOD_META: Record<Method, { label: string; icon: typeof Mail; hint: string; placeholder: string }> = {
+  passkey: { label: '通行密钥', icon: Fingerprint, hint: '用这台设备的指纹、面容或手机确认', placeholder: '' },
   totp: { label: '动态码', icon: Smartphone, hint: '输入验证器 App 里当前显示的 6 位数', placeholder: '6 位动态码' },
   email: { label: '邮箱验证码', icon: Mail, hint: '', placeholder: '邮件里的 6 位验证码' },
   recovery: { label: '恢复码', icon: KeyRound, hint: '输入开启两步验证时保存的恢复码，每个只能用一次', placeholder: 'xxxxx-xxxxx' },
@@ -49,10 +51,46 @@ export function Login() {
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) => setForm({ ...form, [k]: e.target.value });
   const go = (m: Mode) => (setError(''), setForm((f) => ({ ...f, code: '' })), setMode(m));
 
+  const passkeySupported = typeof window !== 'undefined' && browserSupportsWebAuthn();
+
+  /** 浏览器弹出的通行密钥窗口被用户取消时不算错误 */
+  const cancelled = (e: unknown) => (e as Error)?.name === 'NotAllowedError' || (e as Error)?.name === 'AbortError';
+
+  /** 免密码：直接用通行密钥登录 */
+  async function passkeyLogin() {
+    setBusy(true);
+    setError('');
+    try {
+      const { key, options } = await api<{ key: string; options: any }>('/auth/passkey/options', { method: 'POST' });
+      const response = await startAuthentication({ optionsJSON: options });
+      await enter(await api<User>('/auth/passkey', { body: { key, response } }));
+    } catch (e) {
+      if (!cancelled(e)) setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 两步验证的第二步用通行密钥 */
+  async function passkeySecondStep(c = challenge) {
+    if (!c) return;
+    setBusy(true);
+    setError('');
+    try {
+      const { options } = await api<{ options: any }>('/auth/2fa/passkey/options', { body: { ticket: c.ticket } });
+      const response = await startAuthentication({ optionsJSON: options });
+      await enter(await api<User>('/auth/2fa/passkey', { body: { ticket: c.ticket, response } }));
+    } catch (e) {
+      if (!cancelled(e)) setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   /** 登录成功：新账号用浏览器时区作为初始时区 */
   async function enter(user: User, fresh = false) {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    qc.setQueryData(['me'], fresh && tz ? await api<User>('/me', { method: 'PATCH', body: { timezone: tz } }).catch(() => user) : user);
+    qc.setQueryData(['me'], fresh && !user.mustSetup2fa && tz ? await api<User>('/me', { method: 'PATCH', body: { timezone: tz } }).catch(() => user) : user);
   }
 
   async function sendLoginEmail(ticket: string) {
@@ -71,6 +109,7 @@ export function Login() {
     setError('');
     setForm((f) => ({ ...f, code: '' }));
     if (m === 'email' && c && !emailSent) void sendLoginEmail(c.ticket);
+    if (m === 'passkey') void passkeySecondStep(c);
   }
 
   async function submit(e: FormEvent) {
@@ -81,19 +120,26 @@ export function Login() {
       if (mode === 'login') {
         const r = await api<User & { challenge?: Challenge }>('/auth/login', { body: { email: form.email, password: form.password } });
         if (r.challenge) {
-          setChallenge(r.challenge);
+          const usable = r.challenge.methods.filter((m) => m !== 'passkey' || passkeySupported);
+          if (!usable.length) {
+            setError('当前环境不支持通行密钥，请通过 HTTPS 使用支持的浏览器，或联系管理员重置两步验证。');
+            return;
+          }
+          setChallenge({ ...r.challenge, methods: usable });
           setEmailSent(false);
           setMode('twofactor');
           setForm((f) => ({ ...f, code: '' }));
-          // 默认用动态码；只开了邮箱验证码的直接发信
-          const first = r.challenge.methods.includes('totp') ? 'totp' : r.challenge.methods[0];
+          const first = usable.includes('passkey') ? 'passkey' : usable.includes('totp') ? 'totp' : usable[0];
           setMethod(first);
           if (first === 'email') void sendLoginEmail(r.challenge.ticket);
+          if (first === 'passkey') await passkeySecondStep(r.challenge);
         } else await enter(r);
       } else if (mode === 'register') {
         const r = await api<User & { verify?: boolean }>('/auth/register', { body: { name: form.name, email: form.email, password: form.password, invite: form.invite } });
         if (r.verify) go('verify');
         else await enter(r, true);
+      } else if (mode === 'twofactor' && method === 'passkey') {
+        await passkeySecondStep();
       } else if (mode === 'twofactor') {
         await enter(await api<User>('/auth/2fa', { body: { ticket: challenge!.ticket, method, code: form.code } }));
       } else if (mode === 'verify') {
@@ -126,7 +172,7 @@ export function Login() {
       .catch((e) => setError(e.message));
 
   const title: Record<Mode, string | null> = { login: null, register: null, twofactor: '两步验证', verify: '验证邮箱', forgot: '找回密码', reset: '重置密码' };
-  const submitLabel: Record<Mode, string> = { login: '登录', register: '创建账号', twofactor: '验证并登录', verify: '完成注册', forgot: '发送验证码', reset: '重置密码' };
+  const submitLabel: Record<Mode, string> = { login: '登录', register: '创建账号', twofactor: method === 'passkey' ? '使用通行密钥' : '验证并登录', verify: '完成注册', forgot: '发送验证码', reset: '重置密码' };
   const meta = METHOD_META[method];
 
   return (
@@ -148,7 +194,7 @@ export function Login() {
         )}
         {(mode === 'login' || mode === 'register' || mode === 'forgot') && (
           <Field label="邮箱">
-            <input className="input" type="email" required value={form.email} onChange={set('email')} autoComplete="username" autoFocus />
+            <input className="input" type="email" required value={form.email} onChange={set('email')} autoComplete={mode === 'login' ? 'username webauthn' : 'username'} autoFocus />
           </Field>
         )}
         {(mode === 'login' || mode === 'register') && (
@@ -187,6 +233,7 @@ export function Login() {
             <div className="muted small">
               {method === 'email' ? (emailSent ? `验证码已发送到 ${challenge.emailHint}，15 分钟内有效` : '正在发送验证码…') : meta.hint}
             </div>
+            {method !== 'passkey' && (
             <Field label={meta.label}>
               <input
                 key={method}
@@ -200,6 +247,7 @@ export function Login() {
                 autoFocus
               />
             </Field>
+            )}
           </>
         )}
 
@@ -235,10 +283,15 @@ export function Login() {
 
         {error && <div style={{ color: 'var(--danger)' }}>{error}</div>}
         <button className="btn primary block" disabled={busy}>
-          {mode === 'twofactor' && <ShieldCheck size={15} />}
+          {mode === 'twofactor' && (method === 'passkey' ? <Fingerprint size={15} /> : <ShieldCheck size={15} />)}
           {submitLabel[mode]}
         </button>
 
+        {mode === 'login' && passkeySupported && (
+          <button type="button" className="btn block" disabled={busy} onClick={passkeyLogin}>
+            <Fingerprint size={15} /> 使用通行密钥登录
+          </button>
+        )}
         {mode === 'login' && (
           <div className="auth-links">
             {status.data?.allowRegistration && (
