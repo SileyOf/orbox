@@ -77,8 +77,8 @@ async function build(user: User, input: SendInput, files: Mail.Attachment[], dat
   // 转发的原邮件、继续编辑的草稿：把它们已有的附件带过来
   for (const source of [await locate(user.id, input.forwardOf), await locate(user.id, input.draftOf)]) {
     if (!source) continue;
-    const body = await worker(source.account_id).fetchSource(source.id);
-    for (const a of body.raw) {
+    const parts = await worker(source.account_id).fetchAttachments(source.id);
+    for (const a of parts) {
       opts.attachments!.push({ filename: a.filename, content: a.content, contentType: a.contentType, cid: a.cid });
     }
   }

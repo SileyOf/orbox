@@ -12,6 +12,7 @@ import { parseRefs, subjectKey } from './thread-keys.js';
 import { assignThreads } from './threads.js';
 import { htmlToPlain, makeSnippet, parseSource, structureHasAttachments } from './parse.js';
 import type { ParsedBody } from './parse.js';
+import { attachments } from './attachment-cache.js';
 
 export interface AccountRow {
   id: number;
@@ -580,25 +581,34 @@ class AccountWorker {
   }
 
   private async locate(messageId: number) {
-    const row = await one<{ uid: number; path: string; folder_id: number }>(
-      `SELECT m.uid, m.folder_id, f.path FROM messages m JOIN folders f ON f.id = m.folder_id
-       WHERE m.id = ? AND m.account_id = ?`,
-      [messageId, this.account.id],
+    const row = await one<{ uid: number; path: string; folder_id: number; uid_validity: string | number | null }>(
+      `SELECT m.uid, m.folder_id, f.path, f.uid_validity FROM messages m JOIN folders f ON f.id = m.folder_id AND f.account_id = m.account_id
+       WHERE m.id = ? AND m.account_id = ? AND m.user_id = ?`,
+      [messageId, this.account.id, this.account.user_id],
     );
     if (!row) throw new Error('邮件不存在');
     return row;
   }
 
-  async fetchSource(messageId: number): Promise<ParsedBody> {
-    const { uid, path } = await this.locate(messageId);
+  private async fetchSource({ uid, path }: { uid: number; path: string }): Promise<ParsedBody> {
     const msg = await this.withFolder(path, (c) => c.fetchOne(String(uid), { source: true }, { uid: true }));
     if (!msg || !msg.source) throw new Error('邮件已不在服务器上');
     return parseSource(msg.source);
   }
 
+  /** 只在显式读取附件时落盘；缓存键包含用户、邮箱和 IMAP 文件夹世代。 */
+  async fetchAttachments(messageId: number) {
+    const mail = await this.locate(messageId);
+    const a = this.account;
+    const load = async () => (await this.fetchSource(mail)).raw;
+    if (mail.uid_validity == null) return load();
+    return attachments().get([a.user_id, a.id, a.imap_host, a.imap_port, a.username,
+      mail.folder_id, mail.path, String(mail.uid_validity), mail.uid, messageId], load);
+  }
+
   /** 下载并解析正文，写入本地缓存 */
   async loadBody(messageId: number): Promise<void> {
-    const body = await this.fetchSource(messageId);
+    const body = await this.fetchSource(await this.locate(messageId));
     const meta = await one<{ subject: string; links: LinkInfo[] | null }>('SELECT subject, links FROM messages WHERE id = ?', [messageId]);
     // AI 分拣可能已经补过验证码、挑过关键链接，重新解析正文时保留这些结果
     const fresh = extractLinks(body.html, body.html ? null : body.text);

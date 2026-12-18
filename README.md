@@ -4,7 +4,7 @@
 
 兼容 mailcow 和任何标准 IMAP / SMTP 邮箱；Outlook / Microsoft 365 和 Gmail 支持 OAuth 登录。
 
-[![版本](https://img.shields.io/badge/版本-0.8.0-cceb79)](CHANGELOG.md)
+[![版本](https://img.shields.io/badge/版本-0.9.0-cceb79)](CHANGELOG.md)
 [![Docker](https://img.shields.io/docker/pulls/yuki955/orbox?label=docker%20pulls)](https://hub.docker.com/r/yuki955/orbox)
 [![许可证](https://img.shields.io/badge/许可证-PolyForm%20Noncommercial-blue)](LICENSE)
 
@@ -60,6 +60,7 @@ docker compose up -d --build
 - 会话线程、全文搜索、稍后处理、定时发送、撤销发送、服务器草稿
 - 自动提取续费、验证、物流、退订等关键链接，并提示可疑的钓鱼链接
 - HTML 邮件在沙箱里渲染，默认拦截追踪图片
+- 网页、机器人和转发共用加密附件缓存，容量和保留时间可在后台调整
 - 可视化编辑服务器端过滤规则（Sieve）
 
 **✅ 计划**
@@ -82,6 +83,7 @@ docker compose up -d --build
 - 通行密钥（Passkey）免密登录，或在输入密码后用通行密钥、动态码、邮箱验证码或恢复码验证
 - 可要求管理员或所有用户开启两步验证；支持邮箱验证、邮件找回密码、登录设备管理
 - 后台：站点外观、注册方式（开放 / 邀请码 / 关闭）、用户与权限、共享模型、运行日志
+- 登录和注册限流保存在 MySQL，后台可查看脱敏计数、解除限制
 - 机器人、Outlook / Gmail 登录、系统发信的凭据都在网页里配置，带分步说明
 - 浅色 / 深色 / 自动、通透 / 实色面板、强调色；可安装到手机主屏幕（PWA）
 
@@ -99,7 +101,8 @@ docker compose up -d --build
 cp .env.example .env   # 填好数据库和 APP_SECRET，PUBLIC_URL 用 http://localhost:5173
 npm install
 npm run dev            # 后端 :8787，前端 :5173
-npm test -w server     # 解析器、地址校验、动态码等单元测试
+npm test               # 解析器、动态码、附件缓存等单元测试
+npm run build && npm run test:integration  # 需要 Docker；创建临时数据库和本地邮件服务
 ```
 
 ```
@@ -126,8 +129,9 @@ web/      React + Vite 单页应用
 - [x] 周期计划（账单、农历生日）、简单记
 - [x] 两步验证、邮箱验证、找回密码
 - [x] 通行密钥（Passkey）、强制两步验证、按页面加载
-- [ ] 扩展接口级自动化测试
-- [ ] 1.0：稳定的数据结构和升级路径
+- [x] 附件缓存、登录限流持久化、接口级自动化回归测试
+- [ ] 继续打磨 0.x：邮件同步可靠性、数据结构和升级路径
+- [ ] 1.0 阶段：在稳定的接口基础上着手构建多平台桌面客户端
 
 ## 许可证
 

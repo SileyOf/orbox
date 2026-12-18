@@ -83,9 +83,9 @@ export async function handleAction(user: User, platform: Platform, action: strin
           const atts = (m.attachments || []).filter((a) => !a.inline);
           if (!atts.length) return io.note('没有附件');
           await io.note(`正在发送 ${atts.length} 个附件…`);
-          const body = await worker(m.account_id).fetchSource(id);
+          const parts = await worker(m.account_id).fetchAttachments(id);
           for (const a of atts) {
-            const raw = body.raw[a.i];
+            const raw = parts[a.i];
             // 各平台的机器人文件上限都在几十 MB，超过的给出提示
             if (!raw || raw.size > 45 * 1024 * 1024) {
               await io.reply({ tone: 'info', text: `附件 ${plain(a.filename)} 太大，请在网页里下载。` });

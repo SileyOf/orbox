@@ -12,6 +12,8 @@ import { hashPassword } from '../crypto.js';
 import { exec, getPool, one, query } from '../db.js';
 import { tickets } from './security.js';
 import { logFile, recentLogs } from '../log.js';
+import { listLimits, releaseLimit } from '../login-limits.js';
+import { attachments, cacheOptions, saveCacheOptions } from '../mail/attachment-cache.js';
 import { disconnect, recheckPolicy } from '../events.js';
 import { startAccount, stopAccount } from '../mail/manager.js';
 import { oauthRedirectUri } from '../mail/oauth.js';
@@ -73,6 +75,19 @@ let feishuJob: { state: 'waiting' | 'done' | 'error'; url?: string; error?: stri
 
 export async function adminRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAdmin);
+
+  app.get('/api/admin/attachment-cache', () => attachments().stats());
+  app.put('/api/admin/attachment-cache', (req) => saveCacheOptions(cacheOptions.parse(req.body)));
+  app.delete('/api/admin/attachment-cache', () => attachments().clear());
+  app.get('/api/admin/login-limits', async (_req, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return listLimits();
+  });
+  app.delete('/api/admin/login-limits/:id', async req => {
+    const { id } = z.object({ id: z.string().regex(/^[0-9a-f]{32}$/) }).parse(req.params);
+    await releaseLimit(id);
+    return { ok: true };
+  });
 
   app.get('/api/admin/overview', async () => {
     const count = async (sql: string) => Number((await one<{ n: number }>(sql))!.n);

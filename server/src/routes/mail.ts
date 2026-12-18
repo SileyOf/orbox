@@ -246,8 +246,7 @@ export async function mailRoutes(app: FastifyInstance) {
       [req.params.id, req.user.id],
     );
     if (!msg) return reply.code(404).send({ error: '邮件不存在' });
-    const body = await worker(msg.account_id).fetchSource(msg.id);
-    const att = body.raw[Number(req.params.i)];
+    const att = (await worker(msg.account_id).fetchAttachments(msg.id))[Number(req.params.i)];
     if (!att) return reply.code(404).send({ error: '附件不存在' });
     // 附件内容不可信：只有位图允许内联显示，其余一律作为下载，避免同源下执行 HTML/SVG
     const safeInline = /^image\/(png|jpeg|gif|webp)$/i.test(att.contentType);
@@ -257,7 +256,7 @@ export async function mailRoutes(app: FastifyInstance) {
       .header('Content-Disposition', `${safeInline ? 'inline' : 'attachment'}; filename*=UTF-8''${filename}`)
       .header('X-Content-Type-Options', 'nosniff')
       .header('Content-Security-Policy', "default-src 'none'; sandbox")
-      .header('Cache-Control', 'private, max-age=3600')
+      .header('Cache-Control', 'private, no-store')
       .send(att.content);
   });
 

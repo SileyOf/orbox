@@ -26,9 +26,11 @@ let saved = readSaved();
 const env = process.env;
 
 export const APP_NAME = 'Orbox';
-export const APP_VERSION = '0.8.0';
+export const APP_VERSION = '0.9.0';
 
 export const config = {
+  host: env.ORBOX_LOCAL_ONLY === 'true' ? '127.0.0.1' : '0.0.0.0',
+  trustProxy: (env.TRUSTED_PROXIES ?? 'loopback,uniquelocal').split(',').map(v => v.trim()).filter(Boolean),
   port: Number(process.env.PORT || 8787),
   publicUrl: normalizePublicUrl(env.PUBLIC_URL || saved.publicUrl),
   db: {

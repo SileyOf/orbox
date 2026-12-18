@@ -62,7 +62,7 @@ a{color:#4d7c0f}</style></head><body><div class="wrap">
     // 内嵌图片直接写成 data URI：沙箱里的文档是不透明源，再去请求本站资源容易被浏览器拦下
     const inline = ((m.attachments || []) as AttachmentMeta[]).filter((a) => a.inline && a.cid);
     if (inline.length) {
-      const raw = (await worker(m.account_id).fetchSource(m.id).catch(() => null))?.raw || [];
+      const raw = await worker(m.account_id).fetchAttachments(m.id).catch(() => []);
       for (const a of inline) {
         const att = raw[a.i];
         const ok = att && /^image\/(png|jpeg|gif|webp)$/i.test(att.contentType) && att.size <= 3 * 1024 * 1024;
@@ -85,7 +85,7 @@ a{color:#4d7c0f}</style></head><body><div class="wrap">
     const auth = verifyWebview(req.params.token);
     const m = auth && (await one<{ id: number; account_id: number }>('SELECT id, account_id FROM messages WHERE id = ? AND user_id = ?', [auth.messageId, auth.userId]));
     if (!m) return reply.code(404).send('Not found');
-    const att = (await worker(m.account_id).fetchSource(m.id)).raw[Number(req.params.i)];
+    const att = (await worker(m.account_id).fetchAttachments(m.id))[Number(req.params.i)];
     if (!att) return reply.code(404).send('Not found');
     const safeInline = /^image\/(png|jpeg|gif|webp)$/i.test(att.contentType);
     return reply
@@ -93,6 +93,7 @@ a{color:#4d7c0f}</style></head><body><div class="wrap">
       .header('Content-Disposition', `${safeInline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(att.filename || 'attachment')}`)
       .header('X-Content-Type-Options', 'nosniff')
       .header('Content-Security-Policy', "default-src 'none'; sandbox")
+      .header('Cache-Control', 'private, no-store')
       .send(att.content);
   });
 }

@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Bot, Copy, Download, ExternalLink, Gauge, Hash, ImageUp, KeyRound, LogOut, Mail, MessageCircle, MessagesSquare, Palette, Pencil, Plus, QrCode, RefreshCw, ScrollText, Send, ShieldOff, Trash2, Users } from 'lucide-react';
+import { ArrowLeft, Bot, Copy, Download, ExternalLink, Gauge, HardDrive, Hash, ImageUp, KeyRound, LogOut, Mail, MessageCircle, MessagesSquare, Palette, Pencil, Plus, QrCode, RefreshCw, ScrollText, Send, ShieldOff, Trash2, Users } from 'lucide-react';
 import QRCode from 'qrcode';
 import { useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
@@ -8,6 +8,7 @@ import { useAccounts, useUser } from '../App';
 import { api } from '../api';
 import type { AiProvider } from '../api';
 import { ACCENTS, copyText, toast, toastError } from '../lib';
+import { Maintenance } from './admin/Maintenance';
 import { ProviderDialog } from './settings/Ai';
 import { Section, Setting, Switch } from './settings/ui';
 
@@ -19,13 +20,14 @@ const SECTIONS = [
   { id: 'users', label: '注册与用户', icon: Users },
   { id: 'integrations', label: '集成', icon: Bot },
   { id: 'models', label: '共享模型', icon: KeyRound },
+  { id: 'maintenance', label: '缓存与限流', icon: HardDrive },
   { id: 'logs', label: '运行日志', icon: ScrollText },
 ];
 
 export function Admin() {
   const user = useUser();
   const { section = 'overview' } = useParams();
-  const Page = { overview: Overview, site: SitePage, users: UsersPage, integrations: Integrations, models: Models, logs: Logs }[section] ?? Overview;
+  const Page = { overview: Overview, site: SitePage, users: UsersPage, integrations: Integrations, models: Models, maintenance: Maintenance, logs: Logs }[section] ?? Overview;
   return (
     <div className="settings-layout">
       <nav className="settings-nav">

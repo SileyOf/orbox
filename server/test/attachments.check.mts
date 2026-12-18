@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readdir, readFile, rename, rm, writeFile, utimes } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { parseSource } from '../src/mail/parse.js';
+
+const dir = await mkdtemp(join(tmpdir(), 'orbox-cache-'));
+const secret = randomBytes(32).toString('hex');
+const message = Buffer.from('Content-Type: multipart/mixed; boundary="part"\r\n\r\n--part\r\nContent-Type: text/plain\r\n\r\nBody\r\n--part\r\nContent-Disposition: attachment; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\nprivate attachment data\r\n--part--\r\n');
+const options = { enabled: true, maxMB: 1, ttlDays: 1 };
+try {
+  const mod = await import('../src/mail/attachment-cache.js').catch((e) => { if (e.code !== 'ERR_MODULE_NOT_FOUND') throw e; });
+  assert.ok(mod?.AttachmentCache, '需要持久化附件缓存');
+  const { AttachmentCache } = mod;
+  const open = (key = secret) => new AttachmentCache(dir, key, options);
+  const cache = open();
+  let loads = 0;
+  const fetchParts = async () => { loads++; return (await parseSource(message)).raw; };
+  const id = [1, 2, 3, '4', 5, 6];
+  const results = await Promise.all(Array.from({length: 6}, () => cache.get(id, fetchParts)));
+  assert.equal(loads, 1, '同时请求同一邮件只下载一次');
+  const again = await open().get(id, fetchParts);
+  assert.equal(loads, 1, '重启后可命中');
+  assert.deepEqual(again[0].content, results[0][0].content);
+  assert.equal(again[0].filename, 'a.txt');
+  const files = await readdir(dir);
+  assert.equal(files.length, 1);
+  const data = await readFile(join(dir, files[0]));
+  assert(!data.includes('private attachment data') && !data.includes('a.txt'));
+  await writeFile(join(dir, files[0]), data.subarray(0, 16));
+  await cache.get(id, fetchParts);
+  assert.equal(loads, 2, '损坏自动回源');
+  await cache.get([2, ...id.slice(1)], fetchParts);
+  assert.equal(loads, 3, '不同用户不能共用');
+  await cache.get([1, 2, 3, 'new', 5, 6], fetchParts);
+  assert.equal(loads, 4, 'UIDVALIDITY 变化不复用');
+  assert.equal((await cache.stats()).files, 3);
+  await cache.clear();
+  assert.equal((await cache.stats()).bytes, 0);
+  const large = async () => [{ filename: 'large', content: Buffer.alloc(600_000), size: 600_000, contentType: 'application/octet-stream' }];
+  await cache.get([1], large); await cache.get([2], large);
+  assert.equal((await cache.stats()).files, 1, '超出总容量淘汰旧项');
+  await cache.configure({ ...options, enabled: false });
+  await cache.get([3], large);
+  assert.equal((await cache.stats()).files, 0, '关闭后清空且不再写入');
+  await cache.configure(options);
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const pending = cache.get(id, async () => { started.resolve(); await finish.promise; return fetchParts(); });
+  await started.promise;
+  await cache.clear();
+  finish.resolve();
+  await pending;
+  assert.equal((await cache.stats()).files, 0, '清空时不能让在途请求重新写入');
+  await cache.get(id, fetchParts);
+  const path = join(dir, (await readdir(dir))[0]);
+  await utimes(path, new Date(0), new Date(0));
+  assert.equal((await open().stats()).files, 0, '过期的缓存应自动回收');
+  const file = join(dir, 'not-a-directory');
+  await writeFile(file, 'test');
+  const warn = console.warn;
+  const warnings: unknown[][] = [];
+  try {
+    console.warn = (...args) => warnings.push(args);
+    const faulty = new AttachmentCache(file, secret, options);
+    assert.equal((await faulty.get(id, fetchParts))[0].filename, 'a.txt', '磁盘不可写仍应返回附件');
+    const disabled = { enabled: false, maxMB: 32, ttlDays: 3 };
+    let persisted = false;
+    const saved = await faulty.configure(disabled, async () => { persisted = true; });
+    assert.ok(persisted);
+    assert.match(saved.diskWarning ?? '', /目录/);
+    assert.ok(!saved.diskWarning?.includes(file), '不能暴露磁盘路径');
+    for (const result of [saved, await faulty.stats(), await faulty.clear()]) {
+      const { enabled, maxMB, ttlDays, diskWarning } = result;
+      assert.deepEqual({ enabled, maxMB, ttlDays }, disabled, '磁盘故障不应影响已保存设置');
+      assert.equal(diskWarning, saved.diskWarning);
+    }
+    await assert.rejects(faulty.configure(options, async () => { throw new Error('保存失败'); }), /保存失败/);
+    assert.equal((await faulty.stats()).enabled, false, '持久化失败不应改变设置');
+    assert.equal((await faulty.configure(options)).enabled, true, '故障期间仍可编辑');
+    await rm(file);
+    await faulty.get(id, fetchParts);
+    assert.equal((await faulty.stats()).diskWarning, null, '目录恢复后应自动重试并解除警告');
+    assert.equal((await readdir(file)).length, 1);
+
+    // 已有索引时让删除失败，验证关闭后也会重试清理。
+    const backup = join(dir, 'backup');
+    await rename(file, backup);
+    await writeFile(file, 'test');
+    assert.equal((await faulty.stats()).diskWarning, saved.diskWarning, '已建立索引后目录损坏也要提示');
+    assert.equal((await faulty.clear()).diskWarning, saved.diskWarning);
+    assert.equal((await faulty.configure(disabled)).diskWarning, saved.diskWarning);
+    assert.equal((await faulty.stats()).diskWarning, saved.diskWarning);
+    await rm(file);
+    await rename(backup, file);
+    const recovered = await faulty.stats();
+    assert.equal(recovered.diskWarning, null);
+    assert.equal(recovered.enabled, false);
+    assert.equal(recovered.files, 0);
+    assert.deepEqual(await readdir(file), []);
+    assert.equal(warnings.length, 1, '磁盘错误应提示且避免重复刷屏');
+  } finally { console.warn = warn; }
+  console.log('attachment cache: 并发合并、加密、重启、损坏、隔离、容量、关闭、磁盘故障时读写设置及恢复通过');
+} finally { await rm(dir, { recursive: true, force: true }); }

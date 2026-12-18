@@ -28,6 +28,8 @@ import { mcpRoutes } from './routes/mcp.js';
 import { publicRoutes } from './routes/public.js';
 import { adminRoutes, siteRoutes } from './routes/admin.js';
 import { startScheduler } from './tasks/scheduler.js';
+import { initAttachmentCache } from './mail/attachment-cache.js';
+import { cleanupLimits } from './login-limits.js';
 
 // 某个后台任务（同步、推送、机器人）里漏接的异步错误不应该让整个服务退出重启：记下来继续跑
 process.on('unhandledRejection', (reason) => console.error('[orbox] 未处理的异步错误：', (reason as Error)?.stack || reason));
@@ -54,7 +56,7 @@ await loadSite();
 // 数据库是通过 .env 配置的全新库：还没有任何用户时，同样用安装向导创建管理员
 if (!(await one<{ n: number }>('SELECT COUNT(*) AS n FROM users'))!.n) await runSetup(webDist);
 
-const app = Fastify({ logger: { level: 'warn' }, bodyLimit: 10 * 1024 * 1024, trustProxy: true, forceCloseConnections: true });
+const app = Fastify({ logger: { level: 'warn' }, bodyLimit: 10 * 1024 * 1024, trustProxy: config.trustProxy, forceCloseConnections: true });
 
 app.setErrorHandler((err: any, _req, reply) => {
   if (err instanceof ZodError) {
@@ -109,18 +111,24 @@ if (existsSync(webDist)) {
   );
 }
 
+await initAttachmentCache();
+const cleanupLoginLimits = () => cleanupLimits().catch(() => console.warn('[auth] 清理过期限流记录失败'));
+void cleanupLoginLimits();
+const limitsTimer = setInterval(cleanupLoginLimits, 5 * 60_000);
+limitsTimer.unref();
 await migrateLegacyAi();
 void startBots();
 setNewMailHandler(dispatchNewMail);
 await startAllAccounts();
 const stopScheduler = startScheduler();
 
-await app.listen({ port: config.port, host: '0.0.0.0' });
+await app.listen({ port: config.port, host: config.host });
 console.log(`[orbox] listening on :${config.port}`);
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, async () => {
     stopScheduler();
+    clearInterval(limitsTimer);
     stopAllAccounts();
     await stopBots();
     await app.close();

@@ -131,7 +131,7 @@ export async function runSetup(webDist: string): Promise<void> {
       `[setup] 首次安装：请在浏览器里打开 Orbox 完成配置${needDatabase ? '（数据库、站点、管理员账号）' : '（站点、管理员账号）'}。\n[setup] 安装码：${shown}`,
     );
 
-  const app = Fastify({ logger: { level: 'warn' }, bodyLimit: 64 * 1024, trustProxy: true, forceCloseConnections: true });
+  const app = Fastify({ logger: { level: 'warn' }, bodyLimit: 64 * 1024, trustProxy: config.trustProxy, forceCloseConnections: true });
   await app.register(cookie);
   app.setErrorHandler((err: any, _req, reply) => {
     if (err instanceof ZodError) return reply.code(400).send({ error: err.issues[0]?.message || '参数不正确' });
@@ -298,7 +298,7 @@ export async function runSetup(webDist: string): Promise<void> {
     app.setNotFoundHandler((_req, reply) => reply.code(503).send(notInstalled));
   }
 
-  await app.listen({ port: config.port, host: '0.0.0.0' });
+  await app.listen({ port: config.port, host: config.host });
   banner();
   // 日志滚动后还能找到安装码
   const reminder = setInterval(banner, 10 * 60_000);

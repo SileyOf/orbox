@@ -401,6 +401,22 @@ h1, h2, h3 { margin: 0; font-weight: 650; letter-spacing: -0.01em; }
 .qr-box img { width: 160px; height: 160px; border-radius: 8px; background: #fff; flex: none; }
 .stat4 { grid-template-columns: repeat(4, 1fr); }
 
+/* 后台管理：缓存与限流 */
+.maintenance-error { color: var(--danger); overflow-wrap: anywhere; }
+.cache-form .switch:focus-within { outline: 2px solid var(--accent-ink); outline-offset: 3px; border-radius: 99px; }
+.cache-form .grid2 { padding: 14px 0; }
+.cache-form > .row { justify-content: space-between; flex-wrap: wrap; padding-bottom: 12px; }
+.cache-stats { gap: 0 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+.cache-stats div { padding: 14px 0; }
+.cache-stats b { font-size: clamp(17px, 2vw, 21px); margin-bottom: 4px; }
+.login-limits { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.login-limits .small { margin-top: 3px; }
+@media (max-width: 560px) {
+  .login-limits .setting { flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+  .login-limits .setting > div:first-child { flex-basis: 100%; }
+  .cache-form .btn, .login-limits .btn { min-height: 44px; }
+}
+
 /* 右键菜单 */
 .ctx-menu { position: fixed; z-index: 80; min-width: 200px; max-width: 280px; padding: 5px; box-shadow: var(--shadow); user-select: none; }
 .ctx-row { position: relative; }

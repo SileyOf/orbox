@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { APP_VERSION, config } from './config.js';
 import { hashPassword, randomToken, sha256, verifyPassword } from './crypto.js';
 import { exec, one, query } from './db.js';
+import { loginSucceeded, reserveLogin, reserveRegistration, sourceIP } from './login-limits.js';
 import { mailerReady, sendCode } from './mailer.js';
 import { beginTwoFactor } from './routes/security.js';
 import { ALL_PERMS, publicSite, siteConfig } from './site.js';
@@ -247,20 +248,6 @@ const profilePatch = z.object({
   password: z.object({ current: z.string(), next: z.string().min(8, '密码至少 8 位').max(200) }).optional(),
 });
 
-// 登录失败限流：同一邮箱 15 分钟内失败 10 次、同一 IP 失败 30 次后暂时拒绝。
-// 按邮箱计数可以防止换 IP（或伪造 X-Forwarded-For）绕过。
-const failures = new Map<string, { n: number; until: number }>();
-const WINDOW = 15 * 60_000;
-const limited = (key: string, max: number) => {
-  const f = failures.get(key);
-  return !!f && f.until > Date.now() && f.n >= max;
-};
-const fail = (key: string) => {
-  const f = failures.get(key);
-  if (!f || f.until < Date.now()) failures.set(key, { n: 1, until: Date.now() + WINDOW });
-  else f.n++;
-  if (failures.size > 10_000) for (const [k, v] of failures) if (v.until < Date.now()) failures.delete(k);
-};
 /** 邮箱不存在时也算一次哈希，避免通过响应时间判断哪些邮箱注册过 */
 let dummyHash: Promise<string> | null = null;
 
@@ -290,8 +277,7 @@ export async function authRoutes(app: FastifyInstance) {
       const inv = body.invite && (await one('SELECT code FROM invites WHERE code = ? AND used_by IS NULL AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP())', [body.invite.toUpperCase()]));
       if (!inv) return reply.code(403).send({ error: '邀请码无效或已被使用' });
     }
-    if (limited(`r:${req.ip}`, 10)) return reply.code(429).send({ error: '注册太频繁，请稍后再试' });
-    fail(`r:${req.ip}`);
+    if (!await reserveRegistration(sourceIP(req))) return reply.code(429).send({ error: '注册太频繁，请稍后再试' });
     // 要求验证邮箱：先建一个"待验证"的账号，输对邮件里的验证码才算注册成功并登录
     const mustVerify = count > 0 && site.emailVerification === 'required' && mailerReady();
     const existing = await one<{ id: number; verify_pending: number; last_login_at: Date | null }>(
@@ -338,18 +324,17 @@ export async function authRoutes(app: FastifyInstance) {
   });
 
   app.post('/api/auth/login', async (req, reply) => {
-    const body = z.object({ email: z.string().trim().toLowerCase(), password: z.string() }).parse(req.body);
-    const keys = [`e:${body.email}`, `i:${req.ip}`];
-    if (limited(keys[0], 10) || limited(keys[1], 30)) return reply.code(429).send({ error: '失败次数太多，请 15 分钟后再试' });
+    const body = z.object({ email: z.string().trim().max(254).toLowerCase(), password: z.string() }).parse(req.body);
+    const attempt = await reserveLogin(body.email, sourceIP(req));
+    if (!attempt) return reply.code(429).send({ error: '失败次数太多，请 15 分钟后再试' });
     const row = await one(`SELECT ${USER_COLUMNS} FROM users u WHERE u.email = ?`, [body.email]);
     const ok = row
       ? await verifyPassword(body.password, row.password_hash)
       : await verifyPassword(body.password, await (dummyHash ??= hashPassword('orbox-dummy'))).then(() => false);
     if (!row || !ok) {
-      keys.forEach(fail);
       return reply.code(401).send({ error: '邮箱或密码错误' });
     }
-    failures.delete(keys[0]);
+    await loginSucceeded(attempt);
     if (row.disabled) return reply.code(403).send({ error: '这个账号已被管理员停用' });
     if (row.verify_pending) {
       // 注册后还没验证邮箱：重发一次验证码，让前端回到输入验证码那一步
